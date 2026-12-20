@@ -63,6 +63,8 @@ Home Assistant needs its MQTT integration connected to the same broker.
 | MQTT Broker IP, MQTT Broker Port | The broker (default port 1883). |
 | MQTT Username, MQTT Password | Leave empty if the broker allows anonymous clients. |
 | Switch Device IDs | Comma-separated device IDs of lights to publish as switches. |
+| Excluded Device IDs | Comma-separated Control4 device or proxy IDs to omit from MQTT discovery, state updates and commands. |
+| Excluded Driver Files | Comma-separated protocol driver filenames to exclude, for example `control4_philips_hue_light.c4z`. Matching is case insensitive. |
 | Media Room IDs | Comma-separated room IDs to publish as media players. |
 | Media Room Button-Press Tracking | On (the default): a room's playing, paused or idle state follows play, pause and stop button presses. Off: designed to work like Home Assistant's official Control4 integration. The state is read from the source, and is on if the source is stopped or doesn't report one. |
 | Contact Sensor Binding Map | `deviceID:binding:name` entries, comma separated, for example `512:300:Front Door,512:301:Back Door`. Bindings are 300-319. |
@@ -73,6 +75,17 @@ Home Assistant needs its MQTT integration connected to the same broker.
 | Connection Status, Monitored ..., Last Event, Last Command, Last Error, Messages Sent / Received | Read only, for checking the bridge. |
 
 After changing **Enable Advanced Dimmer Controls** or **Enable LED Color Control**, run **Auto-Discover All Devices** and then **Publish Auto-Discovery**.
+
+Excluding a protocol device also excludes its proxies. Excluding a proxy removes
+the entity associated with that proxy. Previously monitored devices are restored
+when their IDs are removed from the list. Run **Auto-Discover All Devices** to
+find devices that were never monitored. The bridge clears retained discovery
+configs for excluded entities so they disappear from Home Assistant.
+
+Driver exclusions apply to every instance of the named protocol driver and
+its proxies. For example, excluding `control4_philips_hue_light.c4z` leaves
+other drivers using the Light V2 proxy available. Enter the filename shown
+by Control4, including its extension.
 
 ### Actions
 
@@ -202,6 +215,7 @@ python tests/light_v2_test.py
 python tests/outlet_test.py
 python tests/bridge_test.py
 python tests/driver_info_test.py
+python tests/exclusions_test.py
 python tests/media_room_test.py
 ```
 

@@ -297,6 +297,17 @@ local gStatsTimer = nil
 local gLastStatsUpdate = 0
 local gRescanTimer = nil
 local gDeviceLookup = nil -- Monitored device sets and proxy -> device maps (see GetDeviceLookup)
+-- What the two exclusion properties resolve to (see RefreshDriverExclusions)
+local gExclusions = {
+    configured = false,  -- At least one ID or driver file is excluded
+    unresolved = false,  -- Driver files are excluded, but the project's devices couldn't be read to find them
+    deviceIDs = {},      -- Excluded device and proxy IDs: [id] = true
+    proxyParents = {},   -- Protocol device of each proxy: [proxyID] = deviceID
+    knownIDs = {},       -- Every device and proxy ID in the project at the last refresh: [id] = true
+}
+local gExclusionProxyByDevice = {} -- Cached GetProxyID results for exclusion checks: [deviceID] = proxyID
+local gSuppressedDevices = {} -- Monitored devices held back while excluded: [deviceType] = {[id] = true}
+local gPendingRestoredMediaRooms = {} -- Rooms no longer excluded, to publish on the next connection: [id] = true
 local gStats = {
     messagesReceived = 0,
     messagesSent = 0,
@@ -429,6 +440,7 @@ function OnDriverLateInit()
     UpdateMediaRoomCount()
 
     RefreshLightV2Proxies()
+    ApplyDeviceExclusions()
     for _, lightID in ipairs(gMonitoredLights) do
         SubscribeToLight(lightID)
     end
@@ -608,7 +620,7 @@ end
 -- Subscribe to contact sensor variables for battery and temperature
 function SubscribeToContactSensor(deviceID)
     local config = DEVICE_TYPES.CONTACT_SENSOR
-    if not config then return end
+    if not config or IsDeviceExcluded(deviceID, "CONTACT_SENSOR") then return end
 
     Log("Subscribing to contact sensor variables for device " .. deviceID)
 
@@ -896,6 +908,8 @@ function OnPropertyChanged(prop)
         Log("Switch Device IDs property changed - reloading...")
         LoadSwitchIDsFromProperty()
         Log("Switch IDs reloaded. Run 'Auto-Discover All Devices' to apply changes.")
+    elseif prop == "Excluded Device IDs (comma separated)" or prop == "Excluded Driver Files (comma separated)" then
+        OnExclusionsChanged()
     elseif prop == "Media Room IDs (comma separated)" then
         Log("Media Room IDs property changed - reloading...")
         LoadMediaRoomIDsFromProperty()
@@ -913,6 +927,7 @@ function OnPropertyChanged(prop)
     elseif prop == "Contact Sensor Binding Map" then
         Log("Contact Sensor Binding Map property changed - reloading bindings...")
         LoadContactSensorBindingMap()
+        ReapplyDeviceExclusions()
         Log("Binding map reloaded. Bindings are now active.")
         -- Publish discovery for updated bindings
         for _, sensorID in ipairs(gMonitoredContactSensors) do
@@ -952,6 +967,7 @@ end
 -- Find the Light V2 (light_v2.c4i) proxies in the project: Gen3 dimmers and third-party lights
 -- such as Hue. Refreshed whenever lights are loaded, added or discovered.
 function RefreshLightV2Proxies()
+    gExclusionProxyByDevice = {}
     gLightV2Proxies = {}
     for proxyID in pairs(C4:GetDevicesByC4iName("light_v2.c4i") or {}) do
         gLightV2Proxies[tonumber(proxyID)] = true
@@ -1406,9 +1422,9 @@ end
 
 -- Build a map of proxy ID -> device ID
 -- This is used during discovery to convert proxy IDs (from C4:GetDevicesByC4iName) to device IDs for storage
-function BuildProxyToDeviceMap()
+function BuildProxyToDeviceMap(devices)
     local map = {}
-    local devices = C4:GetDevices()
+    devices = devices or C4:GetDevices()
 
     if not devices then
         return map
@@ -1591,7 +1607,38 @@ end
 function IsDeviceMonitored(deviceID, deviceType)
     local set = GetDeviceLookup().sets[deviceType]
     local id = tonumber(deviceID)
-    return set ~= nil and id ~= nil and set[id] == true
+    return set ~= nil and id ~= nil and set[id] == true and not IsDeviceExcluded(id, deviceType)
+end
+
+-- Types stored by protocol device ID, whose entity belongs to one of that device's proxies
+local TYPES_STORED_BY_DEVICE = { LIGHT = true, SWITCH = true, THERMOSTAT = true }
+
+-- Whether a device or proxy is excluded, itself or through its protocol device. With a deviceType,
+-- a device stored by protocol ID is also excluded through the proxy its entity belongs to.
+function IsDeviceExcluded(deviceID, deviceType)
+    if gExclusions.unresolved then
+        return true  -- It can't be told which devices are excluded: hold all of them back
+    end
+    local excludedIDs = gExclusions.deviceIDs
+    local id = tonumber(deviceID)
+    if not id or next(excludedIDs) == nil then
+        return false
+    end
+    local parentID = gExclusions.proxyParents[id]
+    if excludedIDs[id] or (parentID and excludedIDs[parentID]) then
+        return true
+    end
+    return TYPES_STORED_BY_DEVICE[deviceType] == true and excludedIDs[GetExclusionProxyID(id)] == true
+end
+
+-- GetProxyID, cached: exclusions are checked on every publish and variable change
+function GetExclusionProxyID(deviceID)
+    local proxyID = gExclusionProxyByDevice[deviceID]
+    if not proxyID then
+        proxyID = tonumber(GetProxyID(deviceID)) or deviceID
+        gExclusionProxyByDevice[deviceID] = proxyID
+    end
+    return proxyID
 end
 
 -- Generic device loading from persistence
@@ -1642,7 +1689,7 @@ function SaveMonitoredDevices(deviceType)
         saveStr = table.concat(entries, ",")
     else
         -- Lights and thermostats: comma-separated IDs
-        saveStr = table.concat(list, ",")
+        saveStr = table.concat(WithSuppressedDevices(deviceType, list), ",")
     end
 
     C4:PersistSetValue(config.storage_key, saveStr)
@@ -1934,7 +1981,13 @@ function RefreshAllDeviceStates(deviceType)
 end
 
 -- Generic discover all devices
-function DiscoverAllDevices(deviceType)
+function DiscoverAllDevices(deviceType, exclusionsRefreshed)
+    if gExclusions.configured and not exclusionsRefreshed then
+        ApplyDeviceExclusions()
+    end
+    if gExclusions.unresolved then
+        return false
+    end
     local config = DEVICE_TYPES[deviceType]
     local list = GetMonitoredList(deviceType)
 
@@ -1965,10 +2018,10 @@ function DiscoverAllDevices(deviceType)
         for _, proxyID in ipairs(outletProxies) do
             local name = C4:GetDeviceDisplayName(proxyID)
             local state = C4:GetDeviceVariable(proxyID, VARIABLE_IDS.SWITCH_STATE)
-            if name and state ~= nil then
+            if name and state ~= nil and not IsDeviceExcluded(proxyID, "OUTLET") then
                 table.insert(foundDevices, {id = proxyID, name = name})
             else
-                Log("  Skipping outlet proxy " .. proxyID .. " - no name or no state variable")
+                Log("  Skipping outlet proxy " .. proxyID .. " - excluded, no name or no state variable")
             end
         end
     end
@@ -1995,7 +2048,7 @@ function DiscoverAllDevices(deviceType)
                         name = nil
                     end
 
-                    if name then
+                    if name and not IsDeviceExcluded(deviceID, deviceType) then
                     -- Check if already found
                     local alreadyFound = false
                     for _, foundDevice in ipairs(foundDevices) do
@@ -2224,10 +2277,10 @@ function LoadMediaRoomIDsFromProperty()
     -- Add new room IDs
     for _, roomID in ipairs(roomIDsToAdd) do
         local roomName = C4:GetDeviceDisplayName(roomID)
-        if roomName then
+        if roomName and not IsDeviceExcluded(roomID, "MEDIA_ROOM") then
             Log("Adding media room from property: " .. roomID .. " (" .. roomName .. ")")
             table.insert(gMonitoredMediaRooms, roomID)
-        else
+        elseif not roomName then
             LogError("Media room " .. roomID .. " not found - skipping")
         end
     end
@@ -2291,6 +2344,9 @@ end
 
 -- Light Monitoring Functions
 function AddLightToMonitor(lightID)
+    if RefuseExcludedDevice(lightID, "LIGHT") then
+        return false
+    end
     lightID = tonumber(lightID)
     if not lightID then
         LogError("Invalid light ID")
@@ -2390,6 +2446,9 @@ end
 
 -- Switch Device Management Functions
 function AddSwitchToMonitor(switchID)
+    if RefuseExcludedDevice(switchID, "SWITCH") then
+        return false
+    end
     switchID = tonumber(switchID)
     if not switchID then
         LogError("Invalid switch ID")
@@ -2451,6 +2510,9 @@ end
 
 -- Outlet Device Management Functions
 function AddOutletToMonitor(outletID)
+    if RefuseExcludedDevice(outletID, "OUTLET") then
+        return false
+    end
     outletID = tonumber(outletID)
     if not outletID then
         LogError("Invalid outlet ID")
@@ -2513,6 +2575,9 @@ end
 
 -- Thermostat Device Management Functions
 function AddThermostatToMonitor(thermostatID)
+    if RefuseExcludedDevice(thermostatID, "THERMOSTAT") then
+        return false
+    end
     thermostatID = tonumber(thermostatID)
     if not thermostatID then
         LogError("Invalid thermostat ID")
@@ -2594,6 +2659,9 @@ end
 
 -- Media Room Device Management Functions
 function AddMediaRoomToMonitor(roomID)
+    if RefuseExcludedDevice(roomID, "MEDIA_ROOM") then
+        return false
+    end
     roomID = tonumber(roomID)
     if not roomID then
         LogError("Invalid media room ID")
@@ -3480,6 +3548,7 @@ end
 
 -- Publish Contact Sensor Discovery (MQTT auto-discovery for Home Assistant)
 function PublishContactSensorDiscovery(deviceID)
+    if IsDeviceExcluded(deviceID, "CONTACT_SENSOR") then return false end
     if not gMQTTConnected then
         return false
     end
@@ -3603,6 +3672,7 @@ end
 
 -- Publish Contact Sensor State (battery + temperature for all contacts on a device)
 function PublishContactSensorState(deviceID)
+    if IsDeviceExcluded(deviceID, "CONTACT_SENSOR") then return false end
     if not gMQTTConnected then
         return false
     end
@@ -3683,6 +3753,7 @@ function HandleWatchedVariableChanged(idDevice, idVariable, strValue)
         return
     end
 
+    if IsDeviceExcluded(idDevice) then return end
     -- Note: idDevice can be either a device ID or proxy ID depending on which variable changed
     -- - For light/switch state variables (LIGHT_LEVEL, SWITCH_STATE): idDevice is the PROXY ID
     -- - For LED color variables: idDevice is the DEVICE ID
@@ -4002,6 +4073,8 @@ function HandleReceivedFromProxy(idBinding, strCommand, tParams)
             Log("Format: deviceID:binding:name (example: 720:302:Garage Door)")
             return
         end
+
+        if IsDeviceExcluded(binding.deviceID, "CONTACT_SENSOR") then return end
 
         local deviceID = binding.deviceID
         local customName = binding.customName
@@ -6526,6 +6599,343 @@ function ClearDiscoveryConfig(topic)
     end
 end
 
+-- Excluded devices ------------------------------------------------------------------------------
+-- Two properties exclude devices, by ID and by protocol driver filename. RefreshDriverExclusions
+-- resolves both to a set of IDs (gExclusions.deviceIDs), which IsDeviceExcluded looks up.
+-- An excluded device that was monitored is suppressed: taken out of its monitored list and out of
+-- Home Assistant, but still saved, so that it comes back when it is no longer excluded.
+
+-- The entries of a comma-separated property, trimmed, without the empty ones
+function GetPropertyEntries(propertyName)
+    local entries = {}
+    for entry in string.gmatch(Properties[propertyName] or "", "([^,]+)") do
+        local trimmed = string.match(entry, "^%s*(.-)%s*$")
+        if trimmed ~= "" then
+            table.insert(entries, trimmed)
+        end
+    end
+    return entries
+end
+
+function GetExcludedDeviceIDsFromProperty()
+    local ids = {}
+    for _, entry in ipairs(GetPropertyEntries("Excluded Device IDs (comma separated)")) do
+        local id = tonumber(string.match(entry, "^%d+$"))
+        if id and id > 0 then
+            ids[id] = true
+        end
+    end
+    return ids
+end
+
+function GetExcludedDriverFilesFromProperty()
+    local driverFiles = {}
+    for _, entry in ipairs(GetPropertyEntries("Excluded Driver Files (comma separated)")) do
+        driverFiles[string.lower(entry)] = true
+    end
+    return driverFiles
+end
+
+-- Read the exclusion properties again and find the devices they mean. Returns false if excluded
+-- driver files couldn't be resolved: until a later refresh can, every device counts as excluded.
+function RefreshDriverExclusions()
+    local excludedIDs = GetExcludedDeviceIDsFromProperty()
+    local excludedDriverFiles = GetExcludedDriverFilesFromProperty()
+    local hasDriverFiles = next(excludedDriverFiles) ~= nil
+
+    gExclusionProxyByDevice = {}
+    gExclusions = {
+        configured = hasDriverFiles or next(excludedIDs) ~= nil,
+        unresolved = false,
+        deviceIDs = excludedIDs,
+        proxyParents = {},
+        knownIDs = {},
+    }
+    if not gExclusions.configured then
+        return true
+    end
+
+    local devices = GetProjectDevices()
+    if not devices then
+        LogError("Cannot resolve device exclusions - project device list unavailable")
+        gExclusions.unresolved = hasDriverFiles
+        return not gExclusions.unresolved
+    end
+
+    gExclusions.proxyParents = BuildProxyToDeviceMap(devices)
+    for deviceID, info in pairs(devices) do
+        if type(info) == "table" then
+            local relatedIDs = { [deviceID] = true }
+            AddIDs(relatedIDs, info.proxies)
+            if UsesDriverFile(info, excludedDriverFiles) then
+                AddIDs(gExclusions.deviceIDs, relatedIDs)
+                AddIDs(gExclusions.deviceIDs, GetProtocolIDsUsing(info, excludedDriverFiles))
+            end
+            AddIDs(gExclusions.knownIDs, relatedIDs)
+            AddIDs(gExclusions.knownIDs, info.protocol)
+        end
+    end
+    return true
+end
+
+-- Add the keys of a table C4:GetDevices returned (device IDs, numbers or strings) to a set of IDs
+function AddIDs(set, idTable)
+    for key in pairs(idTable or {}) do
+        local id = tonumber(key)
+        if id then
+            set[id] = true
+        end
+    end
+end
+
+-- Whether a C4:GetDevices entry belongs to one of the driver files (a set of lowercase names).
+-- A proxy's entry names the proxy's own file and lists its protocol driver under "protocol":
+-- the protocol driver is the one that counts.
+function UsesDriverFile(info, driverFiles)
+    if type(info.protocol) == "table" and next(info.protocol) ~= nil then
+        return next(GetProtocolIDsUsing(info, driverFiles)) ~= nil
+    end
+    return IsDriverFileListed(info, driverFiles)
+end
+
+-- The protocol devices listed in a C4:GetDevices entry that use one of the driver files
+function GetProtocolIDsUsing(info, driverFiles)
+    local ids = {}
+    for protocolID, protocol in pairs(info.protocol or {}) do
+        if IsDriverFileListed(protocol, driverFiles) then
+            ids[protocolID] = true
+        end
+    end
+    return ids
+end
+
+function IsDriverFileListed(info, driverFiles)
+    local fileName = GetDriverFileName(info)
+    return fileName ~= nil and driverFiles[string.lower(fileName)] == true
+end
+
+-- For a device about to be added by ID: logs and returns true if it is excluded
+function RefuseExcludedDevice(deviceID, deviceType)
+    EnsureDeviceExclusionsKnown(deviceID)
+    if IsDeviceExcluded(deviceID, deviceType) then
+        Log("Cannot monitor excluded device " .. tostring(deviceID))
+        return true
+    end
+    return false
+end
+
+-- A manually entered ID may belong to a device added to the project since the last refresh
+function EnsureDeviceExclusionsKnown(deviceID)
+    if not gExclusions.configured then
+        return
+    end
+    local id = tonumber(deviceID)
+    local isNewDevice = id ~= nil and not gExclusions.knownIDs[id]
+    if gExclusions.unresolved or isNewDevice then
+        ApplyDeviceExclusions()
+    end
+end
+
+-- Resolve the exclusion properties and bring the monitored devices in line with them. Returns
+-- false, changing nothing, if they can't be resolved.
+function ApplyDeviceExclusions()
+    if not RefreshDriverExclusions() then
+        return false
+    end
+    SyncMonitoredDevicesWithExclusions()
+    return true
+end
+
+-- The same after a monitored list was reloaded: the exclusions themselves are still known
+function ReapplyDeviceExclusions()
+    if gExclusions.unresolved then
+        ApplyDeviceExclusions()
+    else
+        SyncMonitoredDevicesWithExclusions()
+    end
+end
+
+function SyncMonitoredDevicesWithExclusions()
+    for _, entry in ipairs(TRACKED_TYPES) do
+        local deviceType = entry[1]
+        local anySuppressed = SuppressExcludedDevices(deviceType)
+        local anyRestored = RestoreSuppressedDevices(deviceType)
+        if anySuppressed or anyRestored then
+            SaveMonitoredDevices(deviceType)
+            UpdateDeviceCount(deviceType)
+        end
+    end
+end
+
+-- Take the excluded devices of one type out of its monitored list. Returns whether there were any.
+function SuppressExcludedDevices(deviceType)
+    local list = GetMonitoredList(deviceType)
+    local anySuppressed = false
+    for i = #list, 1, -1 do
+        local id = list[i]
+        if IsDeviceExcluded(id, deviceType) then
+            StopPublishingDevice(deviceType, id)
+            table.remove(list, i)
+            gSuppressedDevices[deviceType] = gSuppressedDevices[deviceType] or {}
+            gSuppressedDevices[deviceType][id] = true
+            anySuppressed = true
+        end
+    end
+    return anySuppressed
+end
+
+-- Put the suppressed devices of one type that are no longer excluded back into its monitored list.
+-- Returns whether any stopped being suppressed.
+function RestoreSuppressedDevices(deviceType)
+    local suppressed = gSuppressedDevices[deviceType] or {}
+    local anyRestored = false
+    for id in pairs(suppressed) do
+        local isUnboundContactSensor = deviceType == "CONTACT_SENSOR" and not gContactSensorDevices[id]
+        if isUnboundContactSensor then
+            suppressed[id] = nil  -- No longer in the binding map: nothing to restore
+            anyRestored = true
+        elseif not IsDeviceExcluded(id, deviceType) and C4:GetDeviceDisplayName(id) then
+            suppressed[id] = nil
+            if not IsInList(GetMonitoredList(deviceType), id) then
+                ResumePublishingDevice(deviceType, id)
+            end
+            anyRestored = true
+        end
+    end
+    return anyRestored
+end
+
+-- Remove an excluded device's entities from Home Assistant and stop watching it
+function StopPublishingDevice(deviceType, deviceID)
+    for _, topic in ipairs(DeviceConfigTopics(deviceType, deviceID)) do
+        ClearDiscoveryConfig(topic)
+    end
+    local ok, err = pcall(UnsubscribeFromDevice, deviceID, deviceType)
+    if not ok then
+        LogError("Unsubscribing excluded device " .. deviceID .. ": " .. tostring(err))
+    end
+    if deviceType == "MEDIA_ROOM" then
+        CancelTimerObject(gMediaRoomDebounceTimers[deviceID])
+        gMediaRoomDebounceTimers[deviceID] = nil
+        gMediaRoomPlaybackState[deviceID] = nil
+    end
+end
+
+-- Monitor a device again that is no longer excluded
+function ResumePublishingDevice(deviceType, deviceID)
+    table.insert(GetMonitoredList(deviceType), deviceID)
+    if deviceType == "CONTACT_SENSOR" then
+        SubscribeToContactSensor(deviceID)
+    else
+        SubscribeToDevice(deviceID, deviceType)
+    end
+    if deviceType == "MEDIA_ROOM" then
+        PublishRestoredMediaRoom(deviceID)
+    end
+end
+
+-- The IDs to save for a type: the monitored ones, then those held back while excluded
+function WithSuppressedDevices(deviceType, list)
+    local ids = {}
+    for _, id in ipairs(list) do
+        table.insert(ids, id)
+    end
+    for id in pairs(gSuppressedDevices[deviceType] or {}) do
+        if not IsInList(list, id) then
+            table.insert(ids, id)
+        end
+    end
+    return ids
+end
+
+function IsInList(list, value)
+    for _, item in ipairs(list) do
+        if item == value then
+            return true
+        end
+    end
+    return false
+end
+
+-- One of the exclusion properties was edited
+function OnExclusionsChanged()
+    if not ApplyDeviceExclusions() then
+        return
+    end
+    AddMediaRoomsNoLongerExcluded()
+    RepublishDiscoveryAndStates("exclusions changed")
+end
+
+-- A room that was already excluded when it was entered in the media rooms property was never
+-- monitored, so it isn't among the suppressed devices: read that property again
+function AddMediaRoomsNoLongerExcluded()
+    local wasMonitored = {}
+    for _, roomID in ipairs(gMonitoredMediaRooms) do
+        wasMonitored[roomID] = true
+    end
+    LoadMediaRoomIDsFromProperty()
+    for _, roomID in ipairs(gMonitoredMediaRooms) do
+        if not wasMonitored[roomID] then
+            SubscribeToMediaRoom(roomID)
+            PublishRestoredMediaRoom(roomID)
+        end
+    end
+end
+
+-- Automatic discovery runs leave out media room configs (see PublishAllDiscovery), so a restored
+-- room's is sent here: now, or on the next connection
+function PublishRestoredMediaRoom(roomID)
+    if gMQTTConnected then
+        PublishMediaRoomDiscovery(roomID)
+    else
+        gPendingRestoredMediaRooms[roomID] = true
+    end
+end
+
+function PublishPendingRestoredMediaRooms()
+    for roomID in pairs(gPendingRestoredMediaRooms) do
+        if IsDeviceMonitored(roomID, "MEDIA_ROOM") then
+            PublishMediaRoomDiscovery(roomID)
+        end
+    end
+    gPendingRestoredMediaRooms = {}
+end
+
+-- The device ID in one of this bridge's Home Assistant topics, or nil (contact sensor topics are
+-- built from names)
+function GetTopicDeviceID(topic)
+    local id = string.match(topic, "^homeassistant/[^/]+/control4_(%d+)")
+        or string.match(topic, "^homeassistant/[^/]+/control4_room_(%d+)")
+        or string.match(topic, "^homeassistant/[^/]+/control4_thermostat_(%d+)")
+    return tonumber(id)
+end
+
+-- An empty discovery config removes its entity from Home Assistant
+function IsDiscoveryRemoval(topic, message)
+    return message == "" and string.find(topic, "/config$") ~= nil
+end
+
+-- Last check before anything is sent: a publish already on its way (a timer, a discovery run) when
+-- its device was excluded must not bring the entity back
+function IsPublishExcluded(topic)
+    if gExclusions.unresolved then
+        return string.find(topic, "^homeassistant/") ~= nil
+    end
+    local deviceID = GetTopicDeviceID(topic)
+    if not deviceID then
+        return false
+    end
+    if IsDeviceExcluded(deviceID) then
+        return true
+    end
+    for _, suppressed in pairs(gSuppressedDevices) do
+        if suppressed[deviceID] then
+            return true
+        end
+    end
+    return false
+end
+
 function PublishPendingConfigRemovals()
     for topic in pairs(gPendingConfigRemovals) do
         PublishMQTT(topic, "", 1, true)
@@ -7187,6 +7597,9 @@ end
 
 -- The broker accepted the connection
 function OnMQTTConnected()
+    if gExclusions.configured then
+        ApplyDeviceExclusions()  -- Devices may have been added to the project meanwhile
+    end
     gMQTTConnected = true
     gReconnectAttempts = 0
     gLastPublished = {}
@@ -7202,6 +7615,7 @@ function OnMQTTConnected()
 
     -- Devices deleted from the project while disconnected leave Home Assistant now
     PublishPendingConfigRemovals()
+    PublishPendingRestoredMediaRooms()
 
     StartKeepAlive()
 
@@ -7430,6 +7844,10 @@ function UpdateStatsProperties()
 end
 
 function PublishMQTT(topic, message, qos, retain)
+    -- Removing an entity is always allowed: that is how an excluded device leaves Home Assistant
+    if IsPublishExcluded(topic) and not IsDiscoveryRemoval(topic, message) then
+        return false
+    end
     if not gMQTTConnected then
         LogError("Cannot publish - not connected")
         return false
@@ -7532,10 +7950,13 @@ function ExecuteCommand(cmd, params)
     elseif cmd == "DiscoverAll" then
         Log("Auto-discovering all device types...")
         LoadSwitchIDsFromProperty()  -- Refresh switch IDs first
-        DiscoverAllDevices("LIGHT")
-        DiscoverAllDevices("SWITCH")
-        DiscoverAllDevices("OUTLET")
-        DiscoverAllDevices("THERMOSTAT")
+        if gExclusions.configured and not ApplyDeviceExclusions() then
+            return
+        end
+        DiscoverAllDevices("LIGHT", true)
+        DiscoverAllDevices("SWITCH", true)
+        DiscoverAllDevices("OUTLET", true)
+        DiscoverAllDevices("THERMOSTAT", true)
         Log("All device discovery complete")
 
         -- No re-subscribing: the wildcard command subscriptions already cover new devices

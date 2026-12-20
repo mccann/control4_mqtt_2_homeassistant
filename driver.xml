@@ -370,6 +370,22 @@
       </property>
 
       <property>
+        <name>Excluded Device IDs (comma separated)</name>
+        <type>STRING</type>
+        <default></default>
+        <readonly>false</readonly>
+        <description>Control4 device or proxy IDs to exclude from MQTT discovery, state updates and commands. Separate IDs with commas.</description>
+      </property>
+
+      <property>
+        <name>Excluded Driver Files (comma separated)</name>
+        <type>STRING</type>
+        <default></default>
+        <readonly>false</readonly>
+        <description>Comma-separated protocol driver filenames to exclude, for example control4_philips_hue_light.c4z. Matching is case insensitive.</description>
+      </property>
+
+      <property>
         <name>Media Room IDs (comma separated)</name>
         <type>STRING</type>
         <default></default>
