@@ -213,6 +213,7 @@ The tests run `driver.lua` against a mock of the Control4 API:
 pip install lupa
 python tests/light_v2_test.py
 python tests/outlet_test.py
+lua tests/discovery_cache_test.lua
 python tests/bridge_test.py
 python tests/driver_info_test.py
 python tests/exclusions_test.py

@@ -163,10 +163,11 @@ class Bridge:
         self.online()
         self.run("ReceivedFromNetwork(6001, 1883, CONNACK_OK)")
 
-    def settle(self):
+    def settle(self, keep=False):
         """Let the startup timers finish, then forget what was sent."""
         self.fire(6)
-        self.clear()
+        if not keep:
+            self.clear()
 
     def clear(self):
         self.run("mock.sent = {}")
@@ -202,7 +203,7 @@ THERMOSTAT = ('mock.proxies[50] = 51; mock.names[50] = "Hall"; mock.names[51] = 
 
 print("--- Contact sensors: each contact has its own entity ---")
 b = Bridge(TWO_CONTACTS)
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishContactSensorDiscovery(720)")
 configs = [t for t in b.topics() if "binary_sensor" in t and t.endswith("/config")]
 check(sorted(configs) == sorted([GARAGE + "config", FRONT + "config"]), "two contacts on a device: two entities")
@@ -216,7 +217,7 @@ b.run("PublishContactSensorState(720)")
 check(b.payloads(GARAGE + "state") == ["ON"] and b.payloads(FRONT + "state") == ["OFF"], "two contacts: a refresh doesn't mix up states")
 
 b = Bridge(ONE_CONTACT)
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishContactSensorDiscovery(720)")
 check(GARAGE + "config" in b.topics() and "homeassistant/sensor/garage_door_contact_sensor_battery/config" in b.topics(),
       "one contact: same topics as before")
@@ -245,7 +246,7 @@ check(b.payloads(GARAGE + "state") == ["None"], "a refresh keeps it unknown")
 
 print("--- Contact sensors: only what the sensor has ---")
 b = Bridge('Properties["Contact Sensor Binding Map"] = "720:302:Garage Door"; mock.names[720] = "Wired"')
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishContactSensorDiscovery(720); PublishContactSensorState(720)")
 check(not [t for t in b.topics() if "/sensor/" in t], "no battery or temperature: no entities or zero values")
 check(GARAGE + "config" in b.topics(), "no battery or temperature: open/closed entity still there")
@@ -338,7 +339,7 @@ check("homeassistant/+/+/set" in subs, "outlets-only system subscribes to comman
 
 print("--- default_entity_id ---")
 b = Bridge(LIGHT + "; " + THERMOSTAT + "; " + ONE_CONTACT)
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishLightDiscovery(100); PublishThermostatDiscovery(50); PublishContactSensorDiscovery(720)")
 config = {t: json.loads(b.payloads(t)[0]) for t in b.topics() if t.endswith("/config")}
 check(config["homeassistant/light/control4_100/config"].get("default_entity_id") == "light.lamp", "light")
@@ -347,7 +348,7 @@ check(config[GARAGE + "config"].get("default_entity_id") == "binary_sensor.garag
 check(config["homeassistant/sensor/garage_door_contact_sensor_battery/config"].get("default_entity_id")
       == "sensor.garage_door_contact_sensor_battery", "battery sensor")
 b = Bridge('mock.proxies[100] = 101; mock.names[100] = "x"; mock.names[101] = string.char(227, 131, 169); mock.vars[101] = { [1001] = "0" }')
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishLightDiscovery(100)")
 check(json.loads(b.payloads("homeassistant/light/control4_100/config")[0]).get("default_entity_id") == "light.control4_100",
       "a name with no usable characters falls back to the device ID")
@@ -395,7 +396,7 @@ check(kinds >= {"light", "switch", "climate", "text", "number", "media_player", 
 check(NAME in names, "the device name reaches Home Assistant unchanged")
 check('Gate "A" Contact Sensor' in names, "a contact sensor name with quotes reaches Home Assistant unchanged")
 b = Bridge('mock.proxies[100] = 101; mock.names[100] = "x"; mock.names[101] = "Line" .. string.char(9) .. "Tab"; mock.vars[101] = { [1001] = "0" }')
-b.connect(); b.settle()
+b.connect(); b.settle(keep=True)
 b.run("PublishLightDiscovery(100)")
 check(json.loads(b.payloads("homeassistant/light/control4_100/config")[0])["device"]["name"] == "Line\tTab", "control characters are escaped too")
 
@@ -541,6 +542,16 @@ b.connect(); b.settle()
 b.run('ReceivedFromNetwork(6001, 1883, incoming_publish(0x30, "homeassistant/climate/control4_50/mode/set", "cool"))')
 check(b.value("#mock.cmds") == 1 and b.value("mock.cmds[1].cmd") == "SET_MODE_HVAC" and b.value("mock.cmds[1].id") == 51
       and b.value("mock.cmds[1].params.MODE") == "Cool", "thermostat mode command reaches the thermostat as before")
+
+print("--- Discovery deduplication ---")
+b = Bridge(LIGHT)
+b.connect(); b.settle()
+b.run("PublishLightDiscovery(100); PublishLightDiscovery(100)")
+check("homeassistant/light/control4_100/config" not in b.topics(), "unchanged discovery is skipped")
+b.run('mock.names[100] = "Reading Lamp"; mock.names[101] = "Reading Lamp"; PublishLightDiscovery(100)')
+check(len(b.payloads("homeassistant/light/control4_100/config")) == 1, "changed discovery is published once")
+b.settle(); b.run('ExecuteCommand("PublishDiscovery")'); b.fire(6)
+check(len(b.payloads("homeassistant/light/control4_100/config")) == 1, "the Publish Auto-Discovery action sends unchanged discovery too")
 
 print("--- Home Assistant restarts ---")
 b = Bridge(LIGHT)

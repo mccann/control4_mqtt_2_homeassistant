@@ -287,6 +287,7 @@ local gReconnectAttempts = 0 -- For the backoff; reset by a CONNACK
 local gLastInbound = 0 -- os.time() of the last packet from the broker
 local gLastPingSent = 0
 local gLastPublished = {} -- Last payload published per topic (this connection): unchanged state isn't sent again
+local gLastDiscovery = {} -- Last discovery payload sent per topic on this connection
 local gSkipUnchanged = false -- Set while a state change is published: PublishMQTT skips unchanged payloads
 local gDiscoveryInProgress = false -- A paced discovery run is going
 local gDiscoveryRerun = false -- Home Assistant restarted during it: run once more when it ends
@@ -4333,8 +4334,7 @@ function PublishLightDiscovery(lightID)
     
     local payload = EncodeJSON(AddAvailability(config))
 
-    Log("Publishing auto-discovery for: " .. lightName)
-    Log("  Topic: " .. discoveryTopic)
+    LogDiscovery(lightName, discoveryTopic, payload)
 
     -- What this config was built from: a capabilities change republishes it only if this changes
     gLightColorCapsSig[tonumber(lightID)] = LightDiscoverySignature(proxyID)
@@ -4994,6 +4994,9 @@ function PublishAllDiscovery(auto, onComplete)
 
     gDiscoveryInProgress = true
     ForgetDriverFiles()
+    if not auto then
+        gLastDiscovery = {}  -- The action sends every config, also those already sent
+    end
     Log("========================================")
     Log("Publishing auto-discovery for all devices...")
 
@@ -6145,6 +6148,8 @@ function EncodeJSON(tbl)
             local value = EncodeJSON(v)
             table.insert(result, key .. ":" .. value)
         end
+        -- Stable object ordering makes equivalent discovery payloads comparable.
+        table.sort(result)
         return "{" .. table.concat(result, ",") .. "}"
     end
 end
@@ -7362,6 +7367,7 @@ function HandleHomeAssistantStatus(payload, retained)
     end
     Log("Home Assistant (re)started: sending discovery and states again")
     gLastPublished = {}
+    gLastDiscovery = {}
     PublishMQTT(BRIDGE_STATUS_TOPIC, "online", 1, true)
     RepublishDiscoveryAndStates("Home Assistant started")
 end
@@ -7603,6 +7609,7 @@ function OnMQTTConnected()
     gMQTTConnected = true
     gReconnectAttempts = 0
     gLastPublished = {}
+    gLastDiscovery = {}
     gPendingSubscribes = {}
     gLastInbound = os.time()
     C4:UpdateProperty("Connection Status", "MQTT Connected ✓")
@@ -7843,6 +7850,31 @@ function UpdateStatsProperties()
     end
 end
 
+-- Discovery configs are retained by the broker, so one that is the same as the last one sent isn't
+-- sent again, until the next connection, Home Assistant restart or Publish Auto-Discovery action
+function IsDiscoveryUnchanged(topic, message)
+    return gLastDiscovery[topic] == message
+end
+
+-- Log a config about to be published, unless it won't be sent
+function LogDiscovery(deviceName, topic, payload)
+    if not IsDiscoveryUnchanged(topic, payload) then
+        Log("Publishing auto-discovery for: " .. deviceName)
+        Log("  Topic: " .. topic)
+    end
+end
+
+-- Keep what was sent, to skip it if it is published again unchanged
+function RememberPublished(topic, message)
+    if IsDiscoveryRemoval(topic, message) then
+        gLastDiscovery[topic] = nil  -- The entity may be published again as it was
+    elseif string.find(topic, "/config$") then
+        gLastDiscovery[topic] = message
+    else
+        gLastPublished[topic] = message
+    end
+end
+
 function PublishMQTT(topic, message, qos, retain)
     -- Removing an entity is always allowed: that is how an excluded device leaves Home Assistant
     if IsPublishExcluded(topic) and not IsDiscoveryRemoval(topic, message) then
@@ -7851,6 +7883,10 @@ function PublishMQTT(topic, message, qos, retain)
     if not gMQTTConnected then
         LogError("Cannot publish - not connected")
         return false
+    end
+
+    if IsDiscoveryUnchanged(topic, message) then
+        return true
     end
 
     -- A state change publish (see RunSkippingUnchanged) doesn't send what was last sent
@@ -7871,10 +7907,7 @@ function PublishMQTT(topic, message, qos, retain)
         return false
     end
 
-    -- Remember state payloads (not discovery configs, which are large and always sent)
-    if not string.find(topic, "/config$") then
-        gLastPublished[topic] = message
-    end
+    RememberPublished(topic, message)
     gStats.messagesSent = gStats.messagesSent + 1
     UpdateStatsProperties()
     return true
