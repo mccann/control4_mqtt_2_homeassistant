@@ -8,6 +8,7 @@ Updates are event-driven, with no polling. The driver holds an open MQTT connect
 
 - Lights and dimmers: V1 (`light.c4i`) and Light V2 (`light_v2.c4i`) proxies, including Gen3 dimmers, switches and keypad dimmers, and Light V2 color lights (see [Light V2 and Gen3 lights](#light-v2-and-gen3-lights))
 - Switches
+- Blinds and shades (Home Assistant covers)
 - Wireless outlet switches (see [Outlets](#outlets))
 - Thermostats
 - Contact sensors
@@ -23,6 +24,8 @@ Each Control4 device becomes one Home Assistant device, with the entities below.
 | Color light (Light V2) | Light with color temperature (Kelvin, limited to the light's own range) and/or full color (`xy`), as the light declares. |
 | Switch (light without a level) | Light that is on or off, or a switch if its ID is in **Switch Device IDs**. LED colors, and power and energy sensors, as for dimmers. |
 | Outlet | One switch per outlet. |
+| Blind or shade | Cover with open and close, plus stop and position when supported by the Blind proxy. |
+| Blind group | The same, as a cover group that lists its members ([details](#cover-groups)). |
 | Thermostat | Climate entity: modes Off, Heat, Cool and Heat/Cool (two setpoints); fan modes Auto, On and Circulate; current temperature, humidity and what it is doing (heating, cooling, idle). 50-90 °F in 1° steps. With **Enable LED Color Control**: a text entity for its button LED color. |
 | Contact sensor | A door binary sensor per bound input, plus battery level (%), battery voltage (mV) and temperature (°F) sensors when the sensor reports them. |
 | Media room (experimental) | Media player with power, source selection, volume and mute, through the custom component. |
@@ -87,12 +90,16 @@ its proxies. For example, excluding `control4_philips_hue_light.c4z` leaves
 other drivers using the Light V2 proxy available. Enter the filename shown
 by Control4, including its extension.
 
+Blind groups can be excluded this way too: `control4_blind_group.c4z` leaves out
+every group made with Control4's Blind Group driver, and keeps the blinds in them.
+Home Assistant shows each device's driver filename ([Driver info](#driver-info)).
+
 ### Actions
 
 | Action | What it does |
 |---|---|
 | Connect to / Disconnect from MQTT Broker | Opens or closes the broker connection. |
-| Auto-Discover All Devices | Finds lights, switches, outlets and thermostats in the project and starts monitoring them. |
+| Auto-Discover All Devices | Finds lights, switches, outlets, covers and thermostats in the project and starts monitoring them. |
 | Publish Auto-Discovery | Sends every entity's config to Home Assistant, then every state. |
 | Refresh All Device States | Publishes every monitored device's state again. |
 | List All Monitored Devices, Show Connection Info | Writes them to the log. |
@@ -107,6 +114,26 @@ Topics follow Home Assistant's discovery layout, `homeassistant/<component>/cont
 ### Driver info
 
 Each entity's config names the Control4 driver behind it, as `model_id` under `device`, for example `"model_id": "control4_philips_hue_light.c4z"`. Home Assistant shows it with the model on the device page. Media rooms have none, as a room isn't a driver.
+
+## Covers
+
+**Auto-Discover All Devices** finds Control4 Blind proxies (`blind.c4i`). Each proxy becomes a Home Assistant MQTT cover with a stable ID based on the proxy ID.
+
+- Open and close commands go to the Blind proxy. Stop is offered when the proxy reports stop support.
+- Reported positions are converted from the proxy's closed/open range to Home Assistant's 0–100% range. A position command is offered only when the proxy declares discrete level control. Covers with a secondary closed position do not expose a position slider.
+- While the proxy reports its position as unknown (for example after its driver was loaded), the cover's state is unknown. Its position is then published as 50%, because Home Assistant disables its open button at 100% and its close button at 0%.
+- State changes, including opening and closing, are published from the proxy's watched variables. Devices that lack position feedback can still be controlled using open and close.
+- The bridge reads proxy setup and capabilities when it first encounters a cover. Run **Auto-Discover All Devices** again if capabilities change. Actual feedback depends on the underlying Control4 driver.
+
+### Cover groups
+
+A Blind proxy whose type is **Group** is published as a cover group: Home Assistant shows which covers belong to it. This needs a Home Assistant version with the MQTT `group` option.
+
+- The members are the blinds connected to the group's driver through its **Blind Group** connection in Composer, as with Control4's own Blind Group driver. A group inside another group is listed as a member; its own members aren't added to the outer group.
+- Commands to a group go to the group's Blind proxy, and its state and position come from there. Home Assistant doesn't control the members one by one.
+- A group whose driver doesn't connect its members is published with an empty member list, and works otherwise. Members that are excluded from Home Assistant are left out. To leave out a group itself, add it to **Excluded Device IDs**, or its driver to **Excluded Driver Files** to leave out every group of that kind.
+- After connecting or disconnecting members in Composer, run **Auto-Discover All Devices**.
+- Home Assistant doesn't turn an existing cover into a group. If a blind's type is changed to **Group** after it was published, reload the MQTT integration or restart Home Assistant.
 
 ## Outlets
 
@@ -213,6 +240,8 @@ The tests run `driver.lua` against a mock of the Control4 API:
 pip install lupa
 python tests/light_v2_test.py
 python tests/outlet_test.py
+python tests/cover_test.py
+lua tests/cover_test.lua
 lua tests/discovery_cache_test.lua
 python tests/bridge_test.py
 python tests/driver_info_test.py

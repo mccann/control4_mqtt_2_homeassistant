@@ -163,9 +163,39 @@ local ROOM_SOURCE_VARIABLES = {
 -- Default broker IP in driver.xml: not a real address, it means the broker isn't configured yet
 local BROKER_IP_PLACEHOLDER = "192.168.1.xxx"
 
+-- Blind proxy variables, from the Control4 Blind Proxy documentation
+local COVER_VARIABLE = {
+    OPEN = 1000,
+    FULLY_CLOSED = 1001,
+    STOPPED = 1002,
+    FULLY_OPEN = 1003,
+    LEVEL = 1004,
+    TARGET_LEVEL = 1005,
+    TYPE = 1006,
+    OPENING = 1008,
+    CLOSING = 1009
+}
+
+-- What a Blind proxy's TYPE variable says for a group of blinds
+local COVER_TYPE_GROUP = "Group"
+-- Class of the connection between a blind group's driver and the Blind proxies of its members
+local BLIND_GROUP_CLASS = "BLIND_GROUP"
+
 -- Device Type Configuration Registry
 -- Centralizes configuration for all monitored device types
 local DEVICE_TYPES = {
+    COVER = {
+        name = "Cover",
+        plural = "Covers",
+        storage_key = "MonitoredCovers",
+        property_name = "Monitored Covers",
+        proxy_names = {"blind.c4i"},
+        variable_ids = {
+            COVER_VARIABLE.OPEN, COVER_VARIABLE.FULLY_CLOSED, COVER_VARIABLE.STOPPED,
+            COVER_VARIABLE.FULLY_OPEN, COVER_VARIABLE.LEVEL, COVER_VARIABLE.TARGET_LEVEL,
+            COVER_VARIABLE.OPENING, COVER_VARIABLE.CLOSING, COVER_VARIABLE.TYPE
+        }
+    },
     LIGHT = {
         name = "Light",
         plural = "Lights",
@@ -264,6 +294,7 @@ local gDebugModeTimer = nil -- Auto-timeout timer for debug mode
 local gMonitoredLights = {}
 local gMonitoredSwitches = {} -- Array of switch device IDs
 local gSwitchIDsSet = {} -- Hash set for O(1) switch ID lookups during filtering
+local gMonitoredCovers = {} -- Blind proxy IDs, one entity per proxy
 local gMonitoredOutlets = {} -- Array of outlet device IDs
 local gMonitoredThermostats = {} -- Array of thermostat device IDs
 local gMonitoredMediaRooms = {} -- Array of media room IDs
@@ -404,6 +435,7 @@ function OnDriverInit()
     gMQTTConnected = false
     gMonitoredLights = {}
     gMonitoredSwitches = {}
+    gMonitoredCovers = {}
     gMonitoredOutlets = {}
     gMonitoredThermostats = {}
     gMonitoredMediaRooms = {}
@@ -423,6 +455,7 @@ function OnDriverInit()
     }
     LoadMonitoredLights()
     LoadMonitoredSwitches()
+    LoadMonitoredDevices("COVER")
     LoadMonitoredOutlets()
     LoadMonitoredThermostats()
     LoadMonitoredMediaRooms()
@@ -437,6 +470,7 @@ function OnDriverLateInit()
     UpdateLightCount()
     UpdateSwitchCount()
     UpdateOutletCount()
+    UpdateDeviceCount("COVER")
     UpdateThermostatCount()
     UpdateMediaRoomCount()
 
@@ -452,6 +486,9 @@ function OnDriverLateInit()
 
     for _, outletID in ipairs(gMonitoredOutlets) do
         SubscribeToOutlet(outletID)
+    end
+    for _, coverID in ipairs(gMonitoredCovers) do
+        SubscribeToDevice(coverID, "COVER")
     end
 
     for _, thermostatID in ipairs(gMonitoredThermostats) do
@@ -1520,6 +1557,8 @@ function GetMonitoredList(deviceType)
         return gMonitoredLights
     elseif deviceType == "SWITCH" then
         return gMonitoredSwitches
+    elseif deviceType == "COVER" then
+        return gMonitoredCovers
     elseif deviceType == "OUTLET" then
         return gMonitoredOutlets
     elseif deviceType == "THERMOSTAT" then
@@ -1535,7 +1574,7 @@ end
 -- Monitored devices by type as sets, and the proxy -> device maps that variable changes (which
 -- arrive with the proxy ID) are looked up in. Built once and rebuilt only when a monitored list or
 -- the proxy lookup changes, instead of resolving every monitored device's proxy on every change.
-local LOOKUP_TYPES = {"LIGHT", "SWITCH", "OUTLET", "THERMOSTAT", "MEDIA_ROOM", "CONTACT_SENSOR"}
+local LOOKUP_TYPES = {"COVER", "LIGHT", "SWITCH", "OUTLET", "THERMOSTAT", "MEDIA_ROOM", "CONTACT_SENSOR"}
 
 function InvalidateDeviceLookup()
     gDeviceLookup = nil
@@ -1712,7 +1751,11 @@ function SubscribeToDevice(deviceID, deviceType)
     local config = DEVICE_TYPES[deviceType]
     InvalidateDeviceLookup()
 
-    if deviceType == "LIGHT" or deviceType == "SWITCH" or deviceType == "OUTLET" then
+    if deviceType == "COVER" then
+        for _, varID in ipairs(config.variable_ids) do
+            C4:RegisterVariableListener(deviceID, varID)
+        end
+    elseif deviceType == "LIGHT" or deviceType == "SWITCH" or deviceType == "OUTLET" then
         -- For lights/switches/outlets, state variables are on the proxy
         local proxyID = GetProxyID(deviceID)
         for _, varID in ipairs(config.variable_ids) do
@@ -1875,7 +1918,9 @@ function ListMonitoredDevices(deviceType)
             local proxyID = (deviceType == "LIGHT" or deviceType == "SWITCH" or deviceType == "OUTLET") and GetProxyID(deviceID) or deviceID
             local deviceName = C4:GetDeviceDisplayName(proxyID) or "Unknown"
 
-            if deviceType == "LIGHT" then
+            if deviceType == "COVER" then
+                Log(string.format("  %d. [%d] %s - Cover", i, deviceID, deviceName))
+            elseif deviceType == "LIGHT" then
                 local level = C4:GetDeviceVariable(proxyID, VARIABLE_IDS.LIGHT_LEVEL)
                 if level and level ~= "" then
                     local kind = "Dimmer"
@@ -1945,7 +1990,9 @@ function RefreshAllDeviceStates(deviceType)
     for _, item in ipairs(list) do
         local deviceID = (config.uses_table and item.id) or item
 
-        if deviceType == "LIGHT" then
+        if deviceType == "COVER" then
+            PublishCoverState(deviceID)
+        elseif deviceType == "LIGHT" then
             PublishLightState(deviceID)
             -- Light V2: read its settings and LED colors again (the proxy has no variables for them)
             if IsLightV2(GetProxyID(deviceID)) and (IsLEDControlEnabled() or IsAdvancedDimmerControlEnabled()) then
@@ -2004,6 +2051,10 @@ function DiscoverAllDevices(deviceType, exclusionsRefreshed)
         if deviceType == "OUTLET" then
             Log("  Outlet drivers in the project have " .. #outletProxies .. " outlet(s)")
         end
+    end
+
+    if deviceType == "COVER" then
+        return DiscoverCovers()
     end
 
     -- Build proxy->device map for all device types except media rooms (which don't have separate device/proxy)
@@ -3784,6 +3835,16 @@ function HandleWatchedVariableChanged(idDevice, idVariable, strValue)
 
     -- Check what type of variable this is and find the device ID accordingly
     local lookup = GetDeviceLookup()
+    -- Blind variables overlap light variables, so handle the proxy before light routing.
+    if changedDevice and lookup.sets.COVER[changedDevice] then
+        if gMQTTConnected then
+            if tonumber(idVariable) == COVER_VARIABLE.TYPE then
+                PublishCoverDiscovery(changedDevice)  -- It may have become a group, or stopped being one
+            end
+            RunSkippingUnchanged(function() PublishCoverState(changedDevice) end)
+        end
+        return
+    end
     if LIGHT_PROXY_VARIABLES[idVariable] then
         -- State variables and advanced control variables come from proxy ID - need to find device ID
         -- (proxy -> monitored light, switch or outlet, built once: see GetDeviceLookup)
@@ -4420,6 +4481,584 @@ function PublishSwitchDiscovery(switchID)
     return ok
 end
 
+-- Covers ---------------------------------------------------------------------------------------
+-- A cover is a Blind proxy (blind.c4i), stored by its proxy ID.
+
+-- A Blind proxy's levels and abilities, from GET_SETUP: [proxyID] = setup (see ReadCoverSetup)
+local gCoverSetups = {}
+-- The movement being followed, or the one that ended last: [proxyID] = movement
+--   direction        "opening" or "closing"
+--   startLevel       level when it was first seen, or nil if unknown
+--   targetLevel      where it is heading, or nil if unknown (assumed: all the way)
+--   isCommanded      targetLevel was asked for by Home Assistant, not read from the proxy
+--   stopRequested    Home Assistant sent STOP: it won't get to where it was heading
+--   stoppedPartway   it ended without getting to where it was heading
+--   ended, endLevel  it is over, and the level reported at that moment
+local gCoverMovements = {}
+-- Levels asked for by Home Assistant whose movement hasn't been seen yet: [proxyID] = level
+local gCoverCommands = {}
+
+-- Published while the proxy says that a blind's level is unknown. Home Assistant shows the state
+-- "None" as unknown, but has no such payload for a position: it keeps the last one. At 100 it
+-- disables its open button and at 0 its close button, so a position in between is published to
+-- allow moving the blind either way.
+local COVER_STATE_UNKNOWN = "None"
+local COVER_PERCENT_UNKNOWN = 50
+
+function ResetCoverSetup(proxyID)
+    gCoverSetups[proxyID] = nil
+    gCoverMovements[proxyID] = nil
+    gCoverCommands[proxyID] = nil
+end
+
+-- What was being followed is out of date after a disconnect
+function ForgetCoverMovements()
+    gCoverMovements = {}
+    gCoverCommands = {}
+end
+
+-- Cover setup: levels and abilities of the proxy
+
+function GetCoverSetup(proxyID)
+    if gCoverSetups[proxyID] then
+        return gCoverSetups[proxyID]
+    end
+    local root = RequestCoverSetupXml(proxyID)
+    local setup = ReadCoverSetup(root)
+    if root then
+        gCoverSetups[proxyID] = setup  -- Without an answer: the defaults for now, and ask again next time
+    end
+    return setup
+end
+
+-- The parsed answer to GET_SETUP, or nil if the proxy gave none that can be read
+function RequestCoverSetupXml(proxyID)
+    local answered, xml = pcall(C4.SendUIRequest, C4, proxyID, "GET_SETUP", {})
+    if not answered or type(xml) ~= "string" or xml == "" then
+        return nil
+    end
+    local parsed, root = pcall(C4.ParseXml, C4, xml)
+    if not parsed or type(root) ~= "table" then
+        return nil
+    end
+    return root
+end
+
+-- closed / open / unknown: the levels that mean so (a proxy's range needn't be 0-100). An "Open" or
+-- "Closed" level listed by name comes before the level_* tags, and those before the range's bounds.
+function ReadCoverSetup(root)
+    local function tag(name)
+        local node = GetXmlChild(root, name)
+        return node and node.Value
+    end
+    local levels = GetXmlChild(root, "levels")
+    local range = (levels and levels.Attributes) or {}
+    local named = GetNamedCoverLevels(levels)
+
+    local closed = named.closed or tonumber(tag("level_closed")) or tonumber(range.minimum) or 0
+    local open = named.open or tonumber(tag("level_open")) or tonumber(range.maximum) or 1
+    local unknown = tonumber(range.unknown) or tonumber(tag("level_unknown"))
+
+    -- With a secondary closed level a blind closes in both directions: no single 0-100% scale
+    local hasSecondaryClosed = IsXmlTrue(tag("has_level_closed_secondary"))
+    local reportsPosition = IsXmlTrue(tag("has_level")) and not hasSecondaryClosed and open > closed
+    return {
+        closed = closed,
+        open = open,
+        unknown = unknown,
+        reportsPosition = reportsPosition,
+        acceptsPosition = reportsPosition and IsXmlTrue(tag("level_discrete_control")),
+        canStop = IsXmlTrue(tag("can_stop")) or IsXmlTrue(tag("can_stop_click"))
+    }
+end
+
+-- The levels listed as <level name="Open" level="100"/>, by lowercase name
+function GetNamedCoverLevels(levels)
+    local named = {}
+    for _, node in ipairs((levels and levels.ChildNodes) or {}) do
+        local attributes = node.Attributes or {}
+        if node.Name == "level" and attributes.name then
+            named[string.lower(attributes.name)] = tonumber(attributes.level)
+        end
+    end
+    return named
+end
+
+function GetXmlChild(node, name)
+    for _, child in ipairs((node and node.ChildNodes) or {}) do
+        if child.Name == name then
+            return child
+        end
+    end
+    return nil
+end
+
+function IsXmlTrue(text)
+    return text ~= nil and (string.lower(text) == "true" or text == "1")
+end
+
+-- Cover positions: Home Assistant's 0 (closed) to 100 (open), in the proxy's own levels
+
+function CoverLevelToPercent(setup, level)
+    return math.floor((level - setup.closed) * 100 / (setup.open - setup.closed) + 0.5)
+end
+
+function CoverPercentToLevel(setup, percent)
+    return math.floor(setup.closed + (setup.open - setup.closed) * percent / 100 + 0.5)
+end
+
+function IsCoverLevelInRange(setup, level)
+    return level ~= nil and level ~= setup.unknown and level >= setup.closed and level <= setup.open
+end
+
+-- Cover discovery
+
+-- Unlike other types, covers are found by proxy alone: no variable has to be readable first, and
+-- finding none (or fewer) takes the ones that are gone out of Home Assistant
+function DiscoverCovers()
+    local blindProxies = C4:GetDevicesByC4iName("blind.c4i")
+    if type(blindProxies) ~= "table" then
+        LogError("Cannot discover covers - blind proxy list unavailable")
+        return false
+    end
+
+    local foundIDs, isFound = {}, {}
+    for key in pairs(blindProxies) do
+        local proxyID = tonumber(key)
+        if proxyID and C4:GetDeviceDisplayName(proxyID) and not IsDeviceExcluded(proxyID, "COVER") then
+            table.insert(foundIDs, proxyID)
+            isFound[proxyID] = true
+        end
+    end
+    table.sort(foundIDs)
+
+    for i = #gMonitoredCovers, 1, -1 do
+        local proxyID = gMonitoredCovers[i]
+        if isFound[proxyID] then
+            UnsubscribeFromDevice(proxyID, "COVER")
+        else
+            RemoveDeletedTrackedDevice("COVER", proxyID)
+        end
+    end
+
+    gMonitoredCovers = foundIDs
+    for _, proxyID in ipairs(gMonitoredCovers) do
+        ResetCoverSetup(proxyID)  -- Its capabilities may have changed: read them again
+        SubscribeToDevice(proxyID, "COVER")
+    end
+    SaveMonitoredDevices("COVER")
+    UpdateDeviceCount("COVER")
+
+    if gMQTTConnected then
+        for _, proxyID in ipairs(gMonitoredCovers) do
+            PublishCoverDiscovery(proxyID)
+            PublishCoverState(proxyID)
+        end
+    end
+    return #gMonitoredCovers > 0
+end
+
+function CleanupDeletedCovers()
+    local removed = 0
+    for i = #gMonitoredCovers, 1, -1 do
+        local proxyID = gMonitoredCovers[i]
+        if not C4:GetDeviceDisplayName(proxyID) and RemoveDeletedTrackedDevice("COVER", proxyID) then
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
+function CoverTopic(proxyID)
+    return "homeassistant/cover/control4_" .. proxyID
+end
+
+function CoverUniqueID(proxyID)
+    return "control4_cover_" .. proxyID
+end
+
+-- Cover groups
+--
+-- A blind group is a Blind proxy like any other, of type "Group". Its members are the Blind proxies
+-- connected to its driver. A member can be a group itself: it is listed as such, not expanded.
+
+function IsCoverGroup(proxyID)
+    return C4:GetDeviceVariable(proxyID, COVER_VARIABLE.TYPE) == COVER_TYPE_GROUP
+end
+
+-- The proxy IDs of a group's direct members, in ascending order. Empty if the group's driver keeps
+-- its members to itself instead of connecting them.
+function GetCoverGroupMembers(groupProxyID)
+    local groupDeviceID = BuildProxyToDeviceMap(GetProjectDevices())[groupProxyID]
+    local bindings = groupDeviceID and GetDeviceBindings(groupDeviceID) or {}
+
+    local memberIDs, isMember = {}, {}
+    for _, binding in pairs(bindings) do
+        if IsBlindGroupConnection(binding) then
+            for _, consumer in pairs(binding.boundconsumers or {}) do
+                local memberID = tonumber(consumer.deviceid or "")
+                if memberID and not isMember[memberID] then
+                    isMember[memberID] = true
+                    table.insert(memberIDs, memberID)
+                end
+            end
+        end
+    end
+    table.sort(memberIDs)
+    return memberIDs
+end
+
+function GetDeviceBindings(deviceID)
+    local answered, info = pcall(C4.GetBindingsByDevice, C4, deviceID)
+    return answered and type(info) == "table" and info.bindings or {}
+end
+
+-- The group's side of the connection. A group that is a member of another has the other side too, on
+-- its proxy.
+function IsBlindGroupConnection(binding)
+    if not binding.provider then
+        return false
+    end
+    for _, bindingClass in pairs(binding.bindingclasses or {}) do
+        if bindingClass.class == BLIND_GROUP_CLASS then
+            return true
+        end
+    end
+    return false
+end
+
+-- The unique IDs of a group's members in Home Assistant, without those that aren't published there
+function GetCoverGroupUniqueIDs(groupProxyID)
+    local uniqueIDs = {}
+    for _, memberID in ipairs(GetCoverGroupMembers(groupProxyID)) do
+        if IsDeviceMonitored(memberID, "COVER") then
+            table.insert(uniqueIDs, CoverUniqueID(memberID))
+        end
+    end
+    return uniqueIDs
+end
+
+function PublishCoverDiscovery(proxyID)
+    local coverName = C4:GetDeviceDisplayName(proxyID)
+    if not coverName then
+        return false
+    end
+
+    local setup = GetCoverSetup(proxyID)
+    local isGroup = IsCoverGroup(proxyID)
+    local baseTopic = CoverTopic(proxyID)
+    local objectID = SanitizeEntityName(coverName)
+    local config = {
+        name = JSON_NULL,
+        object_id = objectID,
+        default_entity_id = DefaultEntityID("cover", objectID, proxyID),
+        unique_id = CoverUniqueID(proxyID),
+        command_topic = baseTopic .. "/set",
+        state_topic = baseTopic .. "/state",
+        payload_open = "OPEN",
+        payload_close = "CLOSE",
+        optimistic = false,
+        device = {
+            identifiers = {"control4_" .. proxyID},
+            name = coverName,
+            manufacturer = "Control4",
+            model = isGroup and "Blind Group" or "Blind",
+            model_id = GetDriverFile(proxyID)
+        }
+    }
+    if isGroup then
+        -- Sent even when empty: Home Assistant only accepts members later for a cover that it first
+        -- saw as a group
+        config.group = GetCoverGroupUniqueIDs(proxyID)
+    end
+    if setup.canStop then
+        config.payload_stop = "STOP"
+    end
+    if setup.reportsPosition then
+        config.position_topic = baseTopic .. "/position"
+        config.position_open = 100
+        config.position_closed = 0
+    end
+    if setup.acceptsPosition then
+        config.set_position_topic = baseTopic .. "/position/set"
+    end
+
+    local discoveryTopic = baseTopic .. "/config"
+    local payload = EncodeJSON(AddAvailability(config))
+    LogDiscovery(coverName, discoveryTopic, payload)
+    return PublishMQTT(discoveryTopic, payload, 1, true)
+end
+
+-- Cover commands from Home Assistant
+
+-- Returns true if the topic is a cover's, whether or not the command could be carried out
+function HandleCoverCommand(topic, payload)
+    local id, command = string.match(topic, "^homeassistant/cover/control4_(%d+)/(.+)$")
+    if not id then
+        return false
+    end
+    local proxyID = tonumber(id)
+    if IsDeviceMonitored(proxyID, "COVER") then
+        if command == "set" then
+            HandleCoverMoveCommand(proxyID, payload)
+        elseif command == "position/set" then
+            HandleCoverPositionCommand(proxyID, tonumber(payload))
+        end
+    end
+    return true
+end
+
+function HandleCoverMoveCommand(proxyID, payload)
+    local setup = GetCoverSetup(proxyID)
+    if payload == "OPEN" then
+        SendCoverTarget(proxyID, setup.open)
+    elseif payload == "CLOSE" then
+        SendCoverTarget(proxyID, setup.closed)
+    elseif payload == "STOP" and setup.canStop then
+        StopCover(proxyID)
+    end
+end
+
+function HandleCoverPositionCommand(proxyID, percent)
+    local setup = GetCoverSetup(proxyID)
+    if setup.acceptsPosition and percent and percent >= 0 and percent <= 100 then
+        SendCoverTarget(proxyID, CoverPercentToLevel(setup, percent))
+    end
+end
+
+function SendCoverTarget(proxyID, level)
+    ForgetEndedCoverMovement(proxyID)
+    gCoverCommands[proxyID] = level
+    C4:SendToDevice(proxyID, "SET_LEVEL_TARGET", {LEVEL_TARGET = level})
+end
+
+function StopCover(proxyID)
+    ForgetEndedCoverMovement(proxyID)
+    gCoverCommands[proxyID] = nil
+    local movement = gCoverMovements[proxyID]
+    if movement then
+        movement.stopRequested = true
+    end
+    C4:SendToDevice(proxyID, "STOP", {})
+end
+
+-- With a new command, where the last movement ended no longer has to be assumed
+function ForgetEndedCoverMovement(proxyID)
+    local movement = gCoverMovements[proxyID]
+    if movement and movement.ended then
+        gCoverMovements[proxyID] = nil
+    end
+end
+
+-- Cover state
+--
+-- The variables a blind changes at the end of a movement arrive one by one, in any order. OPENING
+-- or CLOSING often clears before LEVEL and FULLY_OPEN / FULLY_CLOSED are up to date. Published as
+-- they come, a closing blind would go closing -> open (old level) -> closed. So a movement is
+-- followed, and when it ends the cover is taken to be where it was heading until a new level or an
+-- endpoint is reported. The position isn't guessed: it is the reported level, or a placeholder if
+-- the proxy says it is unknown (see COVER_PERCENT_UNKNOWN).
+
+function PublishCoverState(proxyID)
+    if not C4:GetDeviceDisplayName(proxyID) then
+        return false
+    end
+    local setup = GetCoverSetup(proxyID)
+    local report = ReadCoverReport(proxyID, setup)
+    TrackCoverMovement(proxyID, setup, report)
+
+    local percent
+    if report.hasPosition then
+        percent = CoverLevelToPercent(setup, report.level)
+    elseif report.isPositionUnknown then
+        percent = COVER_PERCENT_UNKNOWN
+    end
+    if percent then
+        PublishMQTT(CoverTopic(proxyID) .. "/position", tostring(percent), 0, true)
+    end
+    local state = GetCoverState(setup, report, gCoverMovements[proxyID])
+    if state then
+        PublishMQTT(CoverTopic(proxyID) .. "/state", state, 0, true)
+    end
+    return state ~= nil
+end
+
+-- What the proxy's variables say now
+--   endpoint     "closed" or "open" when it confirms being fully so
+--   direction    "opening" or "closing" while it moves (nil once it is at its target)
+--   level        nil if unknown
+--   targetLevel  nil if there is none in the proxy's range
+--   hasPosition  level can be shown as a percentage
+--   isPositionUnknown  it reports positions, and says that this one is unknown
+--   isOpen       it says it is (at least partly) open: all there is for a blind without levels
+function ReadCoverReport(proxyID, setup)
+    local function isSet(varID)
+        local value = C4:GetDeviceVariable(proxyID, varID)
+        return value == true or value == 1 or value == "1" or value == "true" or value == "True"
+    end
+    local function readLevel(varID)
+        -- "or ''": for a variable the proxy lacks, GetDeviceVariable may return nothing at all, which
+        -- tonumber doesn't accept
+        return tonumber(C4:GetDeviceVariable(proxyID, varID) or "")
+    end
+
+    local report = {}
+
+    local level = readLevel(COVER_VARIABLE.LEVEL)
+    if level ~= setup.unknown then
+        report.level = level
+    end
+    report.hasPosition = setup.reportsPosition and IsCoverLevelInRange(setup, level)
+    report.isPositionUnknown = setup.reportsPosition and level ~= nil and level == setup.unknown
+
+    -- OPEN, FULLY_OPEN and FULLY_CLOSED can't be right about a position that is unknown
+    if not report.isPositionUnknown then
+        report.isOpen = isSet(COVER_VARIABLE.OPEN)
+        if isSet(COVER_VARIABLE.FULLY_CLOSED) then
+            report.endpoint = "closed"
+        elseif isSet(COVER_VARIABLE.FULLY_OPEN) then
+            report.endpoint = "open"
+        end
+    end
+
+    local targetLevel = readLevel(COVER_VARIABLE.TARGET_LEVEL)
+    if IsCoverLevelInRange(setup, targetLevel) then
+        report.targetLevel = targetLevel
+    end
+
+    -- At its target a blind isn't moving, whatever OPENING and CLOSING say. The Blind proxy ignores
+    -- a STOPPED at a level that is both its level and its target, and leaves them set for good. That
+    -- happens when a closed blind is told to close (or an open one to open).
+    local isAtTarget = report.level ~= nil and report.level == report.targetLevel
+    if not isAtTarget then
+        if isSet(COVER_VARIABLE.OPENING) then
+            report.direction = "opening"
+        elseif isSet(COVER_VARIABLE.CLOSING) then
+            report.direction = "closing"
+        end
+    end
+    return report
+end
+
+-- The state to publish, the surest source first, or nil if nothing is known
+function GetCoverState(setup, report, movement)
+    if report.endpoint then
+        return report.endpoint
+    end
+    if report.direction then
+        return report.direction
+    end
+    if movement and not movement.stoppedPartway then
+        return GetCoverDestination(setup, movement)
+    end
+    if report.hasPosition then
+        return CoverStateAtLevel(setup, report.level)
+    end
+    if report.isPositionUnknown then
+        return COVER_STATE_UNKNOWN
+    end
+    -- Without a level, a blind stopped partway is still known not to be closed. Something has to be
+    -- published, or Home Assistant goes on showing the movement.
+    if report.isOpen or movement then
+        return "open"
+    end
+    return nil
+end
+
+function CoverStateAtLevel(setup, level)
+    return level == setup.closed and "closed" or "open"
+end
+
+-- The state a movement ends in. Without a known target it is assumed to go all the way.
+function GetCoverDestination(setup, movement)
+    if movement.targetLevel then
+        return CoverStateAtLevel(setup, movement.targetLevel)
+    end
+    return movement.direction == "closing" and "closed" or "open"
+end
+
+-- Bring gCoverMovements up to date with a report. Afterwards it holds the cover's movement while
+-- it moves, and after it ended until a new level is reported.
+function TrackCoverMovement(proxyID, setup, report)
+    if report.endpoint then
+        gCoverMovements[proxyID] = nil  -- Confirmed: nothing left to guess
+    elseif report.direction then
+        FollowCoverMovement(proxyID, setup, report)
+    else
+        EndCoverMovement(proxyID, setup, report)
+    end
+end
+
+function FollowCoverMovement(proxyID, setup, report)
+    local movement = gCoverMovements[proxyID]
+    local isNew = not movement or movement.ended or movement.direction ~= report.direction
+    if isNew then
+        movement = { direction = report.direction }
+        gCoverMovements[proxyID] = movement
+    end
+    movement.startLevel = movement.startLevel or report.level
+
+    local commandedLevel = gCoverCommands[proxyID]
+    if commandedLevel and IsCoverHeadingFor(setup, movement.direction, report.level, commandedLevel) then
+        movement.targetLevel = commandedLevel
+        movement.isCommanded = true
+        movement.stopRequested = false
+        gCoverCommands[proxyID] = nil
+    elseif isNew then
+        -- Started by something else (a keypad, the app): the command won't be carried out any more.
+        -- During a movement it is kept, as the blind may have to turn around first.
+        gCoverCommands[proxyID] = nil
+    end
+
+    UseReportedCoverTarget(setup, movement, report)
+end
+
+function EndCoverMovement(proxyID, setup, report)
+    local movement = gCoverMovements[proxyID]
+    if not movement then
+        return
+    end
+
+    if movement.ended then
+        local hasNewLevel = report.level ~= nil and report.level ~= movement.endLevel
+        if hasNewLevel then
+            gCoverMovements[proxyID] = nil
+            return
+        end
+    else
+        movement.ended = true
+        movement.endLevel = report.level
+        -- Stopped, or interrupted by a new command
+        movement.stoppedPartway = movement.stopRequested or gCoverCommands[proxyID] ~= nil
+    end
+
+    if not movement.stoppedPartway then
+        UseReportedCoverTarget(setup, movement, report)  -- TARGET_LEVEL may arrive last
+    end
+end
+
+-- Take the proxy's own target for a movement, unless Home Assistant asked for this one
+function UseReportedCoverTarget(setup, movement, report)
+    if movement.isCommanded or movement.stopRequested or not report.targetLevel then
+        return
+    end
+    if movement.ended and movement.targetLevel then
+        return  -- Its target is known: a different one now belongs to the next movement
+    end
+    if IsCoverHeadingFor(setup, movement.direction, movement.startLevel, report.targetLevel) then
+        movement.targetLevel = report.targetLevel
+    end
+end
+
+-- Whether a movement in this direction can end at a level. One that can't is left over from an
+-- earlier movement.
+function IsCoverHeadingFor(setup, direction, fromLevel, targetLevel)
+    if direction == "opening" then
+        return targetLevel ~= setup.closed and (fromLevel == nil or targetLevel >= fromLevel)
+    end
+    return targetLevel ~= setup.open and (fromLevel == nil or targetLevel <= fromLevel)
+end
+
 -- Outlet State Publishing
 function PublishOutletState(outletID)
     -- outletID is the device ID - get proxy ID for reading state variables
@@ -5014,6 +5653,7 @@ function PublishAllDiscovery(auto, onComplete)
     local PublishNextLight
     local PublishNextSwitch
     local PublishNextOutlet
+    local PublishNextCover
     local PublishNextThermostat
     local PublishNextMediaRoom
     local PublishNextContactSensor
@@ -5092,7 +5732,24 @@ function PublishAllDiscovery(auto, onComplete)
             end)
         else
             Log("Auto-discovery complete for " .. #gMonitoredOutlets .. " outlets")
-            -- After outlets, publish thermostats
+            -- After outlets, publish covers
+            PublishNextCover()
+        end
+    end
+
+    -- Publish cover discovery
+    local coverIndex = 1
+    PublishNextCover = function()
+        if coverIndex <= #gMonitoredCovers then
+            PublishCoverDiscovery(gMonitoredCovers[coverIndex])
+            coverIndex = coverIndex + 1
+            -- Delay to prevent overwhelming the socket
+            SafeSetTimer(TIMER_INTERVALS.DISCOVERY_DELAY, function()
+                PublishNextCover()
+            end)
+        else
+            Log("Auto-discovery complete for " .. #gMonitoredCovers .. " covers")
+            -- After covers, publish thermostats
             PublishNextThermostat()
         end
     end
@@ -5196,6 +5853,8 @@ function DeviceConfigTopics(deviceType, deviceID)
         add("homeassistant/switch/control4_" .. deviceID .. "/config")
         addLEDTexts()
         addEnergySensors()
+    elseif deviceType == "COVER" then
+        add("homeassistant/cover/control4_" .. deviceID .. "/config")
     elseif deviceType == "OUTLET" then
         add("homeassistant/switch/control4_" .. deviceID .. "/config")
     elseif deviceType == "THERMOSTAT" then
@@ -5227,7 +5886,7 @@ end
 
 -- Monitored device types, in the order they are listed and removed
 TRACKED_TYPES = {
-    {"LIGHT", "light"}, {"SWITCH", "switch"}, {"OUTLET", "outlet"}, {"THERMOSTAT", "thermostat"},
+    {"LIGHT", "light"}, {"SWITCH", "switch"}, {"OUTLET", "outlet"}, {"COVER", "cover"}, {"THERMOSTAT", "thermostat"},
     {"MEDIA_ROOM", "media room"}, {"CONTACT_SENSOR", "contact sensor"}
 }
 
@@ -5435,6 +6094,10 @@ function HandleMQTTCommand(topic, payload)
     -- The command subscriptions are wildcards: other integrations' command topics under
     -- homeassistant/ arrive too. Only this driver's (control4_ objects) are handled.
     if not (string.find(topic, "^homeassistant/[^/]+/control4_") and string.find(topic, "/set$")) then
+        return
+    end
+
+    if HandleCoverCommand(topic, payload) then
         return
     end
 
@@ -6297,7 +6960,7 @@ function CleanupDeletedDevices()
         end
     end
 
-    local removedOthers = CleanupDeletedOfType("SWITCH") + CleanupDeletedOfType("OUTLET")
+    local removedOthers = CleanupDeletedOfType("SWITCH") + CleanupDeletedOfType("OUTLET") + CleanupDeletedCovers()
     local total = #deletedDevices + removedOthers
 
     Log("")
@@ -6819,6 +7482,9 @@ function StopPublishingDevice(deviceType, deviceID)
     if not ok then
         LogError("Unsubscribing excluded device " .. deviceID .. ": " .. tostring(err))
     end
+    if deviceType == "COVER" then
+        ResetCoverSetup(deviceID)
+    end
     if deviceType == "MEDIA_ROOM" then
         CancelTimerObject(gMediaRoomDebounceTimers[deviceID])
         gMediaRoomDebounceTimers[deviceID] = nil
@@ -6999,6 +7665,9 @@ function RemoveDeletedTrackedDevice(deviceType, deviceID)
         if not ok then
             LogError("Unsubscribing deleted device " .. deviceID .. ": " .. tostring(err))
         end
+    end
+    if deviceType == "COVER" then
+        ResetCoverSetup(deviceID)
     end
     if deviceType == "MEDIA_ROOM" then
         CancelTimerObject(gMediaRoomDebounceTimers[deviceID])
@@ -7419,6 +8088,9 @@ function PublishAllStates()
     for _, outletID in ipairs(gMonitoredOutlets) do
         PublishOutletState(outletID)
     end
+    for _, coverID in ipairs(gMonitoredCovers) do
+        PublishCoverState(coverID)
+    end
     for _, thermostatID in ipairs(gMonitoredThermostats) do
         PublishThermostatState(thermostatID)
         PublishThermostatButtonLEDState(thermostatID)
@@ -7632,7 +8304,7 @@ function OnMQTTConnected()
     -- States first (anything that changed while disconnected), then discovery paced device by
     -- device, then all states again. All from variables and cached Light V2 settings: no
     -- blocking SendUIRequest reads, so a command from Home Assistant is never kept waiting.
-    if #gMonitoredLights > 0 or #gMonitoredSwitches > 0 or #gMonitoredOutlets > 0 or #gMonitoredThermostats > 0 or #gMonitoredMediaRooms > 0 then
+    if #gMonitoredLights > 0 or #gMonitoredSwitches > 0 or #gMonitoredOutlets > 0 or #gMonitoredCovers > 0 or #gMonitoredThermostats > 0 or #gMonitoredMediaRooms > 0 then
         Log("Publishing initial states...")
         SafeSetTimer(TIMER_INTERVALS.RECONNECT_DELAY, function()
             RunWithCachedSettings(PublishAllStates)
@@ -7802,6 +8474,7 @@ function CancelConnectionTimers()
         pcall(function() timer:Cancel() end)
     end
     gActiveTimers = {}
+    ForgetCoverMovements()
     -- Their work stops with them
     gDiscoveryInProgress = false
     gDiscoveryRerun = false
@@ -7963,6 +8636,7 @@ function ExecuteCommand(cmd, params)
         Log("  Monitored Lights: " .. #gMonitoredLights)
         Log("  Monitored Switches: " .. #gMonitoredSwitches)
         Log("  Monitored Outlets: " .. #gMonitoredOutlets)
+        Log("  Monitored Covers: " .. #gMonitoredCovers)
         Log("  Total Devices: " .. (#gMonitoredLights + #gMonitoredSwitches + #gMonitoredOutlets) .. "/" .. LIMITS.MAX_MONITORED_LIGHTS)
         Log("  Monitored Thermostats: " .. #gMonitoredThermostats)
         Log("  Monitored Media Rooms: " .. #gMonitoredMediaRooms)
@@ -7989,6 +8663,7 @@ function ExecuteCommand(cmd, params)
         DiscoverAllDevices("LIGHT", true)
         DiscoverAllDevices("SWITCH", true)
         DiscoverAllDevices("OUTLET", true)
+        DiscoverAllDevices("COVER", true)
         DiscoverAllDevices("THERMOSTAT", true)
         Log("All device discovery complete")
 
@@ -7998,6 +8673,7 @@ function ExecuteCommand(cmd, params)
         ListMonitoredDevices("LIGHT")
         ListMonitoredDevices("SWITCH")
         ListMonitoredDevices("OUTLET")
+        ListMonitoredDevices("COVER")
         ListMonitoredDevices("THERMOSTAT")
         ListMonitoredDevices("MEDIA_ROOM")
         ListMonitoredDevices("CONTACT_SENSOR")
@@ -8006,6 +8682,7 @@ function ExecuteCommand(cmd, params)
         RefreshAllDeviceStates("LIGHT")
         RefreshAllDeviceStates("SWITCH")
         RefreshAllDeviceStates("OUTLET")
+        RefreshAllDeviceStates("COVER")
         RefreshAllDeviceStates("THERMOSTAT")
         RefreshAllDeviceStates("MEDIA_ROOM")
         RefreshAllDeviceStates("CONTACT_SENSOR")

@@ -543,6 +543,11 @@ b.run('ReceivedFromNetwork(6001, 1883, incoming_publish(0x30, "homeassistant/cli
 check(b.value("#mock.cmds") == 1 and b.value("mock.cmds[1].cmd") == "SET_MODE_HVAC" and b.value("mock.cmds[1].id") == 51
       and b.value("mock.cmds[1].params.MODE") == "Cool", "thermostat mode command reaches the thermostat as before")
 
+print("--- A project with covers only ---")
+b = Bridge('mock.persist["MonitoredCovers"] = "501"; mock.names[501] = "Shade"; mock.vars[501] = { [1001] = "1" }')
+b.connect(); b.fire(1)
+check(b.payloads("homeassistant/cover/control4_501/state")[:1] == ["closed"], "states are sent first on connecting, without level variables too")
+
 print("--- Discovery deduplication ---")
 b = Bridge(LIGHT)
 b.connect(); b.settle()

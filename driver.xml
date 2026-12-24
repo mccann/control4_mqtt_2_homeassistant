@@ -441,6 +441,13 @@
       </property>
 
       <property>
+        <name>Monitored Covers</name>
+        <type>STRING</type>
+        <default>0</default>
+        <readonly>true</readonly>
+      </property>
+
+      <property>
         <name>Monitored Outlets</name>
         <type>STRING</type>
         <default>0</default>
