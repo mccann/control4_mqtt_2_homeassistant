@@ -377,6 +377,18 @@
       </property>
 
       <property>
+        <name>Media Room Button-Press Tracking</name>
+        <type>LIST</type>
+        <items>
+          <item>Enabled</item>
+          <item>Disabled</item>
+        </items>
+        <default>Enabled</default>
+        <readonly>false</readonly>
+        <description>Enabled: a media room's playing, paused or idle state is worked out from play, pause and stop button presses. Disabled: it works like Home Assistant's official Control4 integration, with the state read from the source, or just on if the source doesn't report one.</description>
+      </property>
+
+      <property>
         <name>Enable LED Color Control</name>
         <type>LIST</type>
         <items>

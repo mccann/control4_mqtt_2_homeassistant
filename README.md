@@ -25,7 +25,7 @@ Each Control4 device becomes one Home Assistant device, with the entities below.
 | Outlet | One switch per outlet. |
 | Thermostat | Climate entity: modes Off, Heat, Cool and Heat/Cool (two setpoints); fan modes Auto, On and Circulate; current temperature, humidity and what it is doing (heating, cooling, idle). 50-90 °F in 1° steps. With **Enable LED Color Control**: a text entity for its button LED color. |
 | Contact sensor | A door binary sensor per bound input, plus battery level (%), battery voltage (mV) and temperature (°F) sensors when the sensor reports them. |
-| Media room (experimental) | Media player with power, volume and mute, through the custom component. |
+| Media room (experimental) | Media player with power, source selection, volume and mute, through the custom component. |
 
 ### Dimmer entities
 
@@ -64,6 +64,7 @@ Home Assistant needs its MQTT integration connected to the same broker.
 | MQTT Username, MQTT Password | Leave empty if the broker allows anonymous clients. |
 | Switch Device IDs | Comma-separated device IDs of lights to publish as switches. |
 | Media Room IDs | Comma-separated room IDs to publish as media players. |
+| Media Room Button-Press Tracking | On (the default): a room's playing, paused or idle state follows play, pause and stop button presses. Off: designed to work like Home Assistant's official Control4 integration. The state is read from the source, and is on if the source is stopped or doesn't report one. |
 | Contact Sensor Binding Map | `deviceID:binding:name` entries, comma separated, for example `512:300:Front Door,512:301:Back Door`. Bindings are 300-319. |
 | Enable Advanced Dimmer Controls | Dimmer setting entities (on by default). |
 | Enable LED Color Control | Button LED color entities (off by default). |
@@ -184,7 +185,7 @@ From version 4.10:
 - **Home Assistant only:** topics are fixed, and the discovery prefix must be the default `homeassistant`.
 - **Thermostats:** only tested with an Aprilaire thermostat, and other brands may not work. Modes other than Off, Heat, Cool and Auto show as off in Home Assistant, and every thermostat is labelled "Aprilaire".
 - **Contact sensors:** the driver has 20 contact sensor inputs (bindings 300-319). A sensor shows as unknown if the driver receives a command it doesn't recognize, and stays that way until the sensor next opens or closes.
-- **Media room playback state (experimental):** play and pause events are treated as toggles, which suits a Roku but can drift on other sources. The Roku automations in `homeassistant_custom_component` use one specific Roku and room, so they need editing for your system.
+- **Media room playback state (experimental):** with **Media Room Button-Press Tracking** on, play and pause events are treated as toggles, which suits a Roku but can drift on other sources. If a room shows the wrong state, turn it off. The Roku automations in `homeassistant_custom_component` use one specific Roku and room, so they need editing for your system.
 - **Light V2 LED colors changed in Control4:** see [Future work](#future-work).
 
 ## Future work

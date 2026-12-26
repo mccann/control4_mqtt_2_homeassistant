@@ -2,6 +2,7 @@
 
 EXPERIMENTAL: this component is experimental and not fully reliable.
 """
+import asyncio
 import json
 import logging
 from typing import Any
@@ -10,6 +11,7 @@ import voluptuous as vol
 
 from homeassistant.components import mqtt
 from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -17,6 +19,7 @@ from homeassistant.components.media_player import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME, CONF_UNIQUE_ID
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import (
     config_validation as cv,
     device_registry as dr,
@@ -33,6 +36,9 @@ CONF_STATE_TOPIC = "state_topic"
 CONF_COMMAND_TOPIC = "command_topic"
 CONF_AVAILABILITY_TOPIC = "availability_topic"
 CONF_DEVICE = "device"
+
+# Seconds to wait before each request for the state, until one is answered
+STATE_REQUEST_DELAYS = (1, 2, 5, 10, 30)
 
 DISCOVERY_SCHEMA = vol.Schema(
     {
@@ -142,6 +148,8 @@ class MqttMediaPlayer(MediaPlayerEntity):
         self._attr_volume_level = 0.0
         self._attr_is_volume_muted = False
         self._attr_available = False
+        self._attr_source = None
+        self._source_ids: dict[str, int] = {}  # What the room can select, by name
 
         # Supported features
         self._attr_supported_features = (
@@ -156,7 +164,13 @@ class MqttMediaPlayer(MediaPlayerEntity):
             | MediaPlayerEntityFeature.NEXT_TRACK
             | MediaPlayerEntityFeature.PREVIOUS_TRACK
             | MediaPlayerEntityFeature.SEEK
+            | MediaPlayerEntityFeature.SELECT_SOURCE
         )
+
+    @property
+    def source_list(self) -> list[str]:
+        """Names of the sources that can be selected."""
+        return list(self._source_ids)
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to MQTT topics."""
@@ -174,7 +188,9 @@ class MqttMediaPlayer(MediaPlayerEntity):
                 state_str = payload.get("state", "off").lower()
                 if state_str == "off":
                     self._attr_state = MediaPlayerState.OFF
-                elif state_str in ["playing", "on"]:
+                elif state_str == "on":  # What it is playing, if anything, is unknown
+                    self._attr_state = MediaPlayerState.ON
+                elif state_str == "playing":
                     self._attr_state = MediaPlayerState.PLAYING
                 elif state_str == "paused":
                     self._attr_state = MediaPlayerState.PAUSED
@@ -193,6 +209,19 @@ class MqttMediaPlayer(MediaPlayerEntity):
                     self._attr_is_volume_muted = (
                         mute_val if isinstance(mute_val, bool) else mute_val == "true"
                     )
+
+                # Update the type, TV or speaker (not every driver version sends it)
+                device_class = payload.get("device_class")
+                self._attr_device_class = (
+                    MediaPlayerDeviceClass(device_class) if device_class else None
+                )
+
+                # Update sources (not every driver version sends them)
+                self._attr_source = payload.get("source")
+                self._source_ids = {
+                    source["name"]: source["id"]
+                    for source in payload.get("sources", [])
+                }
 
                 # If no availability topic, mark as available when we receive state
                 if not self._availability_topic:
@@ -265,6 +294,23 @@ class MqttMediaPlayer(MediaPlayerEntity):
         # Request initial state from Control4 on startup/reload
         # This ensures HA has the correct state even if restarted
         if self._command_topic:
+            request_task = self.hass.async_create_background_task(
+                self._async_request_initial_state(),
+                f"mqtt_media_player request state {self._state_topic}",
+            )
+            self.async_on_remove(request_task.cancel)
+
+    async def _async_request_initial_state(self) -> None:
+        """Ask for the state until it arrives.
+
+        Home Assistant subscribes to the state topic a moment after
+        async_subscribe returns. The state isn't retained, so an answer that
+        arrives before that is lost.
+        """
+        for delay in STATE_REQUEST_DELAYS:
+            await asyncio.sleep(delay)
+            if self._initialized:
+                return
             _LOGGER.info("Requesting initial state for %s", self.name)
             await mqtt.async_publish(
                 self.hass,
@@ -275,7 +321,7 @@ class MqttMediaPlayer(MediaPlayerEntity):
             )
 
     async def async_turn_on(self) -> None:
-        """Turn the media player on."""
+        """Turn the media player on, with the source it used last."""
         if self._command_topic:
             await mqtt.async_publish(self.hass, self._command_topic, "ON", 0, False)
 
@@ -283,6 +329,16 @@ class MqttMediaPlayer(MediaPlayerEntity):
         """Turn the media player off."""
         if self._command_topic:
             await mqtt.async_publish(self.hass, self._command_topic, "OFF", 0, False)
+
+    async def async_select_source(self, source: str) -> None:
+        """Select a source. This also turns the media player on."""
+        if source not in self._source_ids:
+            raise ServiceValidationError(f"{self.name} has no source named {source}")
+        if self._command_topic:
+            payload = json.dumps(
+                {"command": "select_source", "source_id": self._source_ids[source]}
+            )
+            await mqtt.async_publish(self.hass, self._command_topic, payload, 0, False)
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set volume level, range 0..1."""

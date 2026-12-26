@@ -59,6 +59,9 @@ local VARIABLE_IDS = {
     THERMOSTAT_BUTTON_LED_COLOR = 1001,  -- Button LED Color (RGB format: "255,0,0")
 
     -- Media Room Variables (Room-level control) - EXPERIMENTAL feature
+    ROOM_SELECTED_DEVICE = 1000,          -- Device the room is using (0 = none)
+    ROOM_AUDIO_DEVICE = 1001,             -- Device it is listening to
+    ROOM_VIDEO_DEVICE = 1002,             -- Device it is watching
     ROOM_POWER_STATE = 1010,              -- Room power state (0=off, 1=on)
     ROOM_CURRENT_VOLUME = 1011,           -- Current volume (0-100)
     ROOM_IS_MUTED = 1018,                 -- Mute state (0=unmuted, 1=muted)
@@ -109,6 +112,8 @@ local MQTT_TYPES = {
     PINGRESP = 13
 }
 
+BUTTON_PRESS_TRACKING_PROPERTY = "Media Room Button-Press Tracking"
+
 -- Room Event IDs for Device Event Registration
 -- These events allow tracking of playback state and transport control
 local ROOM_EVENTS = {
@@ -146,6 +151,13 @@ local LIMITS = {
     MAX_BUFFER_SIZE = 10240, -- 10KB max buffer
     MAX_PACKET_SIZE = 8192,  -- 8KB max single packet
     MAX_MONITORED_LIGHTS = 200
+}
+
+-- Room variables that say which source is in use, the most telling one first
+local ROOM_SOURCE_VARIABLES = {
+    VARIABLE_IDS.ROOM_SELECTED_DEVICE,
+    VARIABLE_IDS.ROOM_VIDEO_DEVICE,
+    VARIABLE_IDS.ROOM_AUDIO_DEVICE
 }
 
 -- Default broker IP in driver.xml: not a real address, it means the broker isn't configured yet
@@ -193,6 +205,9 @@ local DEVICE_TYPES = {
         storage_key = "MonitoredMediaRooms",
         property_name = "Monitored Media Rooms",
         variable_ids = {
+            VARIABLE_IDS.ROOM_SELECTED_DEVICE,
+            VARIABLE_IDS.ROOM_AUDIO_DEVICE,
+            VARIABLE_IDS.ROOM_VIDEO_DEVICE,
             VARIABLE_IDS.ROOM_POWER_STATE,
             VARIABLE_IDS.ROOM_CURRENT_VOLUME,
             VARIABLE_IDS.ROOM_IS_MUTED
@@ -253,7 +268,8 @@ local gMonitoredOutlets = {} -- Array of outlet device IDs
 local gMonitoredThermostats = {} -- Array of thermostat device IDs
 local gMonitoredMediaRooms = {} -- Array of media room IDs
 local gMediaRoomDebounceTimers = {} -- Debounce timers for media room state updates
-local gMediaRoomPlaybackState = {} -- Track playback state for each room (playing/paused/stopped/idle)
+local gMediaRoomPlaybackState = {} -- Playback state from button presses (if tracked) and sync_state commands; nil while unknown
+local gMediaRoomSources = {} -- Sources each room can select (see GetMediaRoomSources): [roomID] = list
 local gContactSensorStates = {} -- Cache contact sensor states: [bindingID] = {deviceID, deviceName, state, timestamp}
 local gContactSensorBindings = {} -- Map binding ID to device: [bindingID] = {deviceID, customName}
 local gMonitoredContactSensors = {} -- Array of unique contact sensor device IDs
@@ -892,6 +908,8 @@ function OnPropertyChanged(prop)
                 PublishMediaRoomDiscovery(roomID)
             end
         end
+    elseif prop == BUTTON_PRESS_TRACKING_PROPERTY then
+        OnButtonPressTrackingChanged()
     elseif prop == "Contact Sensor Binding Map" then
         Log("Contact Sensor Binding Map property changed - reloading bindings...")
         LoadContactSensorBindingMap()
@@ -1718,8 +1736,8 @@ function SubscribeToDevice(deviceID, deviceType)
         for eventName, eventID in pairs(ROOM_EVENTS) do
             C4:RegisterDeviceEvent(deviceID, eventID)
         end
-        -- Initialize playback state to idle
-        gMediaRoomPlaybackState[deviceID] = "idle"
+        gMediaRoomPlaybackState[deviceID] = nil
+        WatchPlaybackVariables(deviceID, ReadSourcePlayback(deviceID).variables)
     end
 end
 
@@ -1785,6 +1803,8 @@ function UnsubscribeFromDevice(deviceID, deviceType)
             end
             -- Clear playback state
             gMediaRoomPlaybackState[deviceID] = nil
+            WatchPlaybackVariables(deviceID, {})
+            ForgetMediaRoomSources(deviceID)
         end
     end
 end
@@ -1836,7 +1856,7 @@ function ListMonitoredDevices(deviceType)
                 local power = tonumber(C4:GetDeviceVariable(deviceID, VARIABLE_IDS.ROOM_POWER_STATE) or "") or 0
                 local volume = C4:GetDeviceVariable(deviceID, VARIABLE_IDS.ROOM_CURRENT_VOLUME) or "?"
                 Log(string.format("  %d. [%d] %s - Power: %s, Volume: %s, Playback: %s", i, deviceID, deviceName,
-                    power == 0 and "OFF" or "ON", tostring(volume), gMediaRoomPlaybackState[deviceID] or "idle"))
+                    power == 0 and "OFF" or "ON", tostring(volume), ReadSourcePlayback(deviceID).state or GetTrackedPlaybackState(deviceID)))
             elseif deviceType == "CONTACT_SENSOR" then
                 local deviceInfo = gContactSensorDevices[deviceID]
                 if deviceInfo then
@@ -1902,7 +1922,7 @@ function RefreshAllDeviceStates(deviceType)
         elseif deviceType == "THERMOSTAT" then
             PublishThermostatState(deviceID)
         elseif deviceType == "MEDIA_ROOM" then
-            PublishMediaRoomState(deviceID)
+            RefreshMediaRoomState(deviceID)
         elseif deviceType == "CONTACT_SENSOR" then
             PublishContactSensorState(deviceID)
         -- Note: Touchscreens don't have MQTT state publishing (used only for local C4 actions)
@@ -2967,9 +2987,374 @@ function PublishThermostatButtonLEDState(thermostatID)
 
     return PublishMQTT(stateTopic, hexColor, 1, true)  -- QoS 1, retained
 end
+
+-- Media Room Sources
+-- A room's menus also hold entries that Control4's Navigators don't show as sources:
+-- - Now Playing, Zones and the like aren't devices. They have a negative ID, which is written as an
+--   unsigned 32-bit number: Now Playing is 4294966299, for -997.
+-- - Digital Media is the device Control4 plays its own digital audio with.
+local FIRST_NEGATIVE_ID = 2^31
+local DIGITAL_MEDIA_TYPE = "DIGITAL_AUDIO_CLIENT"
+
+function IsSelectableMediaRoomSource(sourceID, sourceType)
+    local isDevice = sourceID < FIRST_NEGATIVE_ID
+    local isDigitalMedia = sourceType == DIGITAL_MEDIA_TYPE
+    return isDevice and not isDigitalMedia
+end
+
+-- A room answers GET_WATCH_DEVICES and GET_LISTEN_DEVICES with the sources in its Watch and Listen
+-- menus: <sources><source><id>123</id><type>HDMI</type></source>...</sources>
+function ReadMediaRoomSourceIDs(roomID, command)
+    local sourceIDs = {}
+    local answered, xml = pcall(C4.SendToDevice, C4, roomID, command, {})
+    if answered and type(xml) == "string" then
+        for sourceXML in string.gmatch(xml, "<source>(.-)</source>") do
+            local sourceID = tonumber(string.match(sourceXML, "<id>%s*(%d+)%s*</id>") or "")
+            local sourceType = string.match(sourceXML, "<type>%s*(.-)%s*</type>")
+            if sourceID and IsSelectableMediaRoomSource(sourceID, sourceType) then
+                table.insert(sourceIDs, sourceID)
+            end
+        end
+    end
+    return sourceIDs
+end
+
+-- Sources can share a name, but Home Assistant needs to tell them apart
+function MakeSourceNamesUnique(sources)
+    local nameCounts = {}
+    for _, source in ipairs(sources) do
+        nameCounts[source.name] = (nameCounts[source.name] or 0) + 1
+    end
+    for _, source in ipairs(sources) do
+        if nameCounts[source.name] > 1 then
+            source.name = source.name .. " (" .. source.id .. ")"
+        end
+    end
+end
+
+-- The sources a room can select, Watch before Listen: a list of {id, name, selectCommand}.
+-- One in both menus is selected as a Watch source, which plays its audio too.
+function GetMediaRoomSources(roomID)
+    if gMediaRoomSources[roomID] then
+        return gMediaRoomSources[roomID]
+    end
+
+    local sources = {}
+    local alreadyListed = {}
+    local function addSources(listCommand, selectCommand)
+        for _, sourceID in ipairs(ReadMediaRoomSourceIDs(roomID, listCommand)) do
+            if not alreadyListed[sourceID] then
+                alreadyListed[sourceID] = true
+                local name = C4:GetDeviceDisplayName(sourceID) or ("Source " .. sourceID)
+                table.insert(sources, {id = sourceID, name = name, selectCommand = selectCommand})
+            end
+        end
+    end
+    addSources("GET_WATCH_DEVICES", "SELECT_VIDEO_DEVICE")
+    addSources("GET_LISTEN_DEVICES", "SELECT_AUDIO_DEVICE")
+    MakeSourceNamesUnique(sources)
+
+    if #sources > 0 then  -- None may mean that the room isn't ready yet: ask again next time
+        gMediaRoomSources[roomID] = sources
+    end
+    return sources
+end
+
+function ForgetMediaRoomSources(roomID)
+    gMediaRoomSources[roomID] = nil
+end
+
+function FindMediaRoomSource(roomID, sourceID)
+    for _, source in ipairs(GetMediaRoomSources(roomID)) do
+        if source.id == sourceID then
+            return source
+        end
+    end
+    return nil
+end
+
+function IsRoomSourceVariable(variableID)
+    for _, sourceVariableID in ipairs(ROOM_SOURCE_VARIABLES) do
+        if variableID == sourceVariableID then
+            return true
+        end
+    end
+    return false
+end
+
+-- The source a room is using, or nil. A device outside the room's menus still gets its name shown.
+function GetCurrentMediaRoomSource(roomID)
+    local unlistedDevice = nil
+    for _, variableID in ipairs(ROOM_SOURCE_VARIABLES) do
+        local deviceID = tonumber(C4:GetDeviceVariable(roomID, variableID) or "") or 0
+        if deviceID > 0 then
+            local source = FindMediaRoomSource(roomID, deviceID)
+            if source then
+                return source
+            end
+            local name = C4:GetDeviceDisplayName(deviceID)
+            if name and not unlistedDevice then
+                unlistedDevice = {id = deviceID, name = name}
+            end
+        end
+    end
+    return unlistedDevice
+end
+
+function LastMediaRoomSourceKey(roomID)
+    return "MediaRoomLastSource_" .. roomID
+end
+
+-- Control4 clears a room's source when it turns off, so it is kept here to turn the room on again
+function RememberMediaRoomSource(roomID, source)
+    local key = LastMediaRoomSourceKey(roomID)
+    if tonumber(C4:PersistGetValue(key) or "") ~= source.id then
+        C4:PersistSetValue(key, tostring(source.id))
+    end
+end
+
+-- What was playing or paused says nothing about a newly selected source. Button-press tracking keeps
+-- it all the same, until the next button press.
+function ForgetPlaybackStateIfSourceChanged(roomID)
+    if IsButtonPressTrackingEnabled() then
+        return
+    end
+    local currentSource = GetCurrentMediaRoomSource(roomID)
+    if not currentSource then
+        return
+    end
+    local lastSourceID = tonumber(C4:PersistGetValue(LastMediaRoomSourceKey(roomID)) or "")
+    local isNewSource = currentSource.id ~= lastSourceID
+    if isNewSource then
+        gMediaRoomPlaybackState[roomID] = nil
+        RememberMediaRoomSource(roomID, currentSource)
+    end
+end
+
+function SelectMediaRoomSource(roomID, sourceID)
+    local source = FindMediaRoomSource(roomID, tonumber(sourceID))
+    if not source then
+        LogError("Media room " .. roomID .. " has no source " .. tostring(sourceID))
+        return false
+    end
+    Log("Selecting " .. source.name .. " (" .. source.id .. ") in media room " .. roomID)
+    C4:SendToDevice(roomID, source.selectCommand, {deviceid = source.id})
+    return true
+end
+
+function IsMediaRoomOn(roomID)
+    return (tonumber(C4:GetDeviceVariable(roomID, VARIABLE_IDS.ROOM_POWER_STATE) or "") or 0) ~= 0
+end
+
+-- Control4 has no command to turn a room on: selecting a source does it. This takes the source
+-- used last, or the first one in the room's menus.
+function TurnOnMediaRoom(roomID)
+    if IsMediaRoomOn(roomID) then
+        Log("Media room " .. roomID .. " is already on")
+        return true
+    end
+    local lastSourceID = tonumber(C4:PersistGetValue(LastMediaRoomSourceKey(roomID)) or "")
+    local source = FindMediaRoomSource(roomID, lastSourceID) or GetMediaRoomSources(roomID)[1]
+    if not source then
+        LogError("Can't turn on media room " .. roomID .. ": it has no Watch or Listen sources")
+        return false
+    end
+    return SelectMediaRoomSource(roomID, source.id)
+end
+
+-- What kind of player Home Assistant shows a room as: a TV if it has something to watch, or a
+-- speaker if it can only listen. Unknown (nil) while the room has no sources.
+function MediaRoomDeviceClass(roomID)
+    local sources = GetMediaRoomSources(roomID)
+    if #sources == 0 then
+        return nil
+    end
+    for _, source in ipairs(sources) do
+        local isWatchSource = source.selectCommand == "SELECT_VIDEO_DEVICE"
+        if isWatchSource then
+            return "tv"
+        end
+    end
+    return "speaker"
+end
+
+-- The source fields of a room's state message, as JSON text
+function MediaRoomSourceJSON(roomID, currentSource)
+    local selectable = {}
+    for _, source in ipairs(GetMediaRoomSources(roomID)) do
+        table.insert(selectable, {id = source.id, name = source.name})
+    end
+    return string.format('"source": %s,\n  "sources": %s',
+        EncodeJSON(currentSource and currentSource.name or JSON_NULL), EncodeJSON(selectable))
+end
+
+-- Media Room Playback State
+-- With button-press tracking on, it follows the room's play, pause, stop and scan events, and a room
+-- is "idle" until there is one (see HandleDeviceEvent).
+-- With it off, this is designed to work like Home Assistant's official Control4 integration. The
+-- room's media info names the device that is playing, and that device or its protocol device says in
+-- variables whether it is playing, paused or stopped. They are found by name, as each driver numbers
+-- its own. A room is "on" when its source is stopped or doesn't say.
+function IsButtonPressTrackingEnabled()
+    local setting = Properties[BUTTON_PRESS_TRACKING_PROPERTY] or "Enabled"
+    return setting == "Enabled"
+end
+
+function OnButtonPressTrackingChanged()
+    for _, roomID in ipairs(gMonitoredMediaRooms) do
+        gMediaRoomPlaybackState[roomID] = nil
+        WatchPlaybackVariables(roomID, ReadSourcePlayback(roomID).variables)
+        if gMQTTConnected then
+            PublishMediaRoomState(roomID)
+        end
+    end
+end
+
+local MEDIA_INFO_VARIABLE = "CURRENT MEDIA INFO"
+local PLAYBACK_VARIABLES = {  -- The first one that is true counts
+    {name = "PLAYING", state = "playing"},
+    {name = "PAUSED", state = "paused"},
+    {name = "STOPPED", state = "on"}
+}
+
+-- Variables watched for each room's playback state: [roomID] = {["<deviceID>:<variableID>"] = variable}
+gPlaybackVariables = {}
+
+-- A device's variables by name: {deviceID, id, value}
+function GetVariablesByName(deviceID)
+    local byName = {}
+    for variableID, variable in pairs(C4:GetDeviceVariables(deviceID) or {}) do
+        if type(variable) == "table" and variable.name and tonumber(variableID) then
+            byName[variable.name] = {deviceID = deviceID, id = tonumber(variableID), value = variable.value}
+        end
+    end
+    return byName
+end
+
+function IsVariableTrue(variable)
+    local value = string.lower(tostring(variable.value))
+    return value == "true" or value == "1"
+end
+
+-- The device a room's media info says is playing, or nil:
+-- <mediainfo><deviceid>123</deviceid><medSrcDev>456</medSrcDev>...</mediainfo>
+function GetPlayingDeviceID(mediaInfo)
+    local text = tostring(mediaInfo)
+    local sourceID = string.match(text, '[<"]medSrcDev[^%w]*(%d+)')
+    local deviceID = string.match(text, '[<"]deviceid[^%w]*(%d+)')
+    local playingID = tonumber(sourceID or deviceID or "") or 0
+    return playingID > 0 and playingID or nil
+end
+
+-- What the device a room is playing says about its playback:
+-- - state: "playing", "paused" or "on" (stopped), or nil if it doesn't say
+-- - isReported: whether it has playback variables at all
+-- - variables: the ones this was read from, to watch
+-- Nothing is read while button presses are tracked instead.
+function ReadSourcePlayback(roomID)
+    local playback = {state = nil, isReported = false, variables = {}}
+    if IsButtonPressTrackingEnabled() then
+        return playback
+    end
+    local mediaInfo = GetVariablesByName(roomID)[MEDIA_INFO_VARIABLE]
+    if not mediaInfo then
+        return playback
+    end
+    table.insert(playback.variables, mediaInfo)
+
+    local playingID = GetPlayingDeviceID(mediaInfo.value)
+    if not playingID then
+        return playback
+    end
+    local protocolDeviceID = BuildProxyToDeviceMap()[playingID]
+    for _, deviceID in ipairs({playingID, protocolDeviceID}) do
+        local variables = GetVariablesByName(deviceID)
+        for _, playbackVariable in ipairs(PLAYBACK_VARIABLES) do
+            local variable = variables[playbackVariable.name]
+            if variable then
+                playback.isReported = true
+                table.insert(playback.variables, variable)
+                if not playback.state and IsVariableTrue(variable) then
+                    playback.state = playbackVariable.state
+                end
+            end
+        end
+    end
+    return playback
+end
+
+function IsPlaybackVariable(deviceID, variableID)
+    local key = deviceID .. ":" .. variableID
+    for _, variables in pairs(gPlaybackVariables) do
+        if variables[key] then
+            return true
+        end
+    end
+    return false
+end
+
+-- Watch these variables for a room, and stop watching its previous ones. Rooms can share a source.
+function WatchPlaybackVariables(roomID, variables)
+    local previous = gPlaybackVariables[roomID] or {}
+    local current = {}
+    for _, variable in ipairs(variables) do
+        current[variable.deviceID .. ":" .. variable.id] = variable
+    end
+    gPlaybackVariables[roomID] = current
+
+    for key, variable in pairs(current) do
+        if not previous[key] then
+            C4:RegisterVariableListener(variable.deviceID, variable.id)
+        end
+    end
+    for _, variable in pairs(previous) do
+        if not IsPlaybackVariable(variable.deviceID, variable.id) then
+            C4:UnregisterVariableListener(variable.deviceID, variable.id)
+        end
+    end
+end
+
+function PublishRoomsUsingPlaybackVariable(deviceID, variableID)
+    if not gMQTTConnected then
+        return
+    end
+    local key = deviceID .. ":" .. variableID
+    for roomID, variables in pairs(gPlaybackVariables) do
+        if variables[key] then
+            PublishMediaRoomStateDebounced(roomID)
+        end
+    end
+end
+
+-- What is known without the source: from button presses (if tracked) or a sync_state command
+function GetTrackedPlaybackState(roomID)
+    local unknownState = IsButtonPressTrackingEnabled() and "idle" or "on"
+    return gMediaRoomPlaybackState[roomID] or unknownState
+end
+
+-- "playing", "paused", "idle", "on" or "off"
+function GetMediaRoomState(roomID, sourcePlayback)
+    if sourcePlayback.state then
+        return sourcePlayback.state
+    end
+    if not IsMediaRoomOn(roomID) then
+        return "off"
+    end
+    if sourcePlayback.isReported then
+        return "on"
+    end
+    return GetTrackedPlaybackState(roomID)
+end
+
+-- Publish a room's state with its sources read again, as they can be changed in Composer
+function RefreshMediaRoomState(roomID)
+    ForgetMediaRoomSources(roomID)
+    return PublishMediaRoomState(roomID)
+end
+
 -- Media Room State Publishing
 -- EXPERIMENTAL: media room support (with the mqtt_media_player custom component) is experimental.
--- Playback state is inferred from room events and is not fully reliable.
+-- With button-press tracking, playback state is inferred from room events and is not fully reliable.
 function PublishMediaRoomState(roomID)
     local roomName = C4:GetDeviceDisplayName(roomID)
     if not roomName then
@@ -2978,34 +3363,39 @@ function PublishMediaRoomState(roomID)
     end
 
     -- Read media room variables
-    local powerState = tonumber(C4:GetDeviceVariable(roomID, VARIABLE_IDS.ROOM_POWER_STATE) or "0") or 0
     local volume = tonumber(C4:GetDeviceVariable(roomID, VARIABLE_IDS.ROOM_CURRENT_VOLUME) or "0") or 0
     local isMuted = tonumber(C4:GetDeviceVariable(roomID, VARIABLE_IDS.ROOM_IS_MUTED) or "0") or 0
 
-    -- Determine state based on power and tracked playback state
-    -- If room is off, state is "off"
-    -- If room is on, use the tracked playback state (playing/paused/idle)
-    local state
-    if powerState == 0 then
-        state = "off"
-        gMediaRoomPlaybackState[roomID] = "idle"  -- Reset playback state when room turns off
-    else
-        -- Room is on - use tracked playback state or default to "idle"
-        state = gMediaRoomPlaybackState[roomID] or "idle"
+    if not IsMediaRoomOn(roomID) then
+        gMediaRoomPlaybackState[roomID] = nil
     end
+    local sourcePlayback = ReadSourcePlayback(roomID)
+    WatchPlaybackVariables(roomID, sourcePlayback.variables)
+    local state = GetMediaRoomState(roomID, sourcePlayback)
     local muteState = (isMuted == 1)
+
+    local currentSource = GetCurrentMediaRoomSource(roomID)
+    if currentSource then
+        RememberMediaRoomSource(roomID, currentSource)
+    end
 
     -- Build JSON payload for custom MQTT media player component
     local payload = string.format([[{
   "state": "%s",
   "volume_level": %.2f,
-  "is_volume_muted": %s
-}]], state, volume / 100.0, muteState and "true" or "false")
+  "is_volume_muted": %s,
+  "device_class": %s,
+  %s
+}]], state, volume / 100.0, muteState and "true" or "false",
+     EncodeJSON(MediaRoomDeviceClass(roomID) or JSON_NULL), MediaRoomSourceJSON(roomID, currentSource))
 
     local topic = "homeassistant/media_player/control4_room_" .. roomID .. "/state"
 
     Log("Publishing media room state for: " .. roomName)
     Log("  State: " .. state .. ", Volume: " .. volume .. ", Muted: " .. tostring(muteState))
+    if not IsButtonPressTrackingEnabled() then
+        Log("  State reported by the source: " .. (sourcePlayback.isReported and "yes" or "no"))
+    end
 
     return PublishMQTT(topic, payload, 0, false)
 end
@@ -3080,7 +3470,7 @@ function PublishMediaRoomDiscovery(roomID)
         PublishMQTT(availabilityTopic, "online", 1, true)
 
         -- Publish initial state
-        PublishMediaRoomState(roomID)
+        RefreshMediaRoomState(roomID)
         return true
     else
         LogError("Failed to publish media room discovery")
@@ -3287,6 +3677,12 @@ function OnWatchedVariableChanged(idDevice, idVariable, strValue)
 end
 
 function HandleWatchedVariableChanged(idDevice, idVariable, strValue)
+    -- Checked first, because a source's driver can number its variables like the ones below
+    if IsPlaybackVariable(idDevice, idVariable) then
+        PublishRoomsUsingPlaybackVariable(idDevice, idVariable)
+        return
+    end
+
     -- Note: idDevice can be either a device ID or proxy ID depending on which variable changed
     -- - For light/switch state variables (LIGHT_LEVEL, SWITCH_STATE): idDevice is the PROXY ID
     -- - For LED color variables: idDevice is the DEVICE ID
@@ -3405,6 +3801,14 @@ function HandleWatchedVariableChanged(idDevice, idVariable, strValue)
         end
         local timestamp = os.date("%H:%M:%S")
         C4:UpdateProperty("Last Event", deviceName .. " LED @ " .. timestamp)
+
+    elseif isMediaRoom and IsRoomSourceVariable(idVariable) then
+        ForgetMediaRoomSources(actualDeviceID)  -- The new source may have just been added to the room
+        ForgetPlaybackStateIfSourceChanged(actualDeviceID)
+        if gMQTTConnected then
+            PublishMediaRoomStateDebounced(actualDeviceID)
+        end
+        C4:UpdateProperty("Last Event", deviceName .. " source @ " .. os.date("%H:%M:%S"))
 
     -- Handle media room variables
     elseif isMediaRoom and (idVariable == VARIABLE_IDS.ROOM_POWER_STATE or
@@ -3550,7 +3954,7 @@ function HandleDeviceEvent(idDevice, eventId)
     end
 
     -- Update and publish state if changed
-    if newState then
+    if newState and IsButtonPressTrackingEnabled() then
         gMediaRoomPlaybackState[idDevice] = newState
         Log(roomName .. " - " .. eventName .. " → " .. newState)
 
@@ -4645,7 +5049,7 @@ function PublishAllDiscovery(auto, onComplete)
                 -- its retained config already reaches it when Home Assistant restarts: only the
                 -- room's availability and state here
                 PublishMQTT("homeassistant/media_player/control4_room_" .. roomID .. "/availability", "online", 1, true)
-                PublishMediaRoomState(roomID)
+                RefreshMediaRoomState(roomID)
             else
                 PublishMediaRoomDiscovery(roomID)
             end
@@ -5092,7 +5496,7 @@ function HandleMQTTCommand(topic, payload)
         -- Handle simple ON/OFF commands
         if payload == "ON" then
             Log("Turning on media room " .. targetRoomID)
-            C4:SendToDevice(targetRoomID, "ON", {})
+            TurnOnMediaRoom(targetRoomID)
         elseif payload == "OFF" then
             Log("Turning off media room " .. targetRoomID)
             C4:SendToDevice(targetRoomID, "ROOM_OFF", {})
@@ -5151,8 +5555,10 @@ function HandleMQTTCommand(topic, payload)
                         Log("State request for room " .. targetRoomID)
                         -- Publish current state immediately (no debounce)
                         if gMQTTConnected then
-                            PublishMediaRoomState(targetRoomID)
+                            RefreshMediaRoomState(targetRoomID)
                         end
+                    elseif cmd.command == "select_source" then
+                        SelectMediaRoomSource(targetRoomID, cmd.source_id)
                     elseif cmd.command == "sync_state" then
                         -- HA automation polled Roku and is telling us the actual state
                         -- Update our internal tracking to match Roku's reality without sending commands
@@ -5160,7 +5566,7 @@ function HandleMQTTCommand(topic, payload)
                         if actualState and (actualState == "playing" or actualState == "paused" or actualState == "idle" or actualState == "off") then
                             local oldState = gMediaRoomPlaybackState[targetRoomID] or "unknown"
                             if actualState == "off" then
-                                gMediaRoomPlaybackState[targetRoomID] = "idle"
+                                gMediaRoomPlaybackState[targetRoomID] = nil
                             else
                                 gMediaRoomPlaybackState[targetRoomID] = actualState
                             end

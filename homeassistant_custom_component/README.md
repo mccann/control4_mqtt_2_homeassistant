@@ -11,7 +11,7 @@ Home Assistant's built-in MQTT integration supports auto-discovery for many plat
 - Adding `mqtt_media_player` platform with full auto-discovery support
 - Following Home Assistant's standard MQTT discovery patterns
 - Enabling Control4 media rooms to appear automatically in Home Assistant
-- Supporting volume control, mute, power, and state tracking
+- Supporting source selection, volume control, mute, power, and state tracking
 
 ## Installation
 
@@ -80,22 +80,31 @@ The state topic publishes JSON with the following fields:
 
 ```json
 {
-  "state": "off|idle|playing|paused",
+  "state": "off|on|idle|playing|paused",
   "volume_level": 0.5,
-  "is_volume_muted": false
+  "is_volume_muted": false,
+  "device_class": "tv",
+  "source": "Apple TV",
+  "sources": [{"id": 123, "name": "Apple TV"}, {"id": 456, "name": "Radio"}]
 }
 ```
 
-- `state`: Current playback state (off, idle, playing, paused)
+- `state`: Current state, depending on the driver's **Media Room Button-Press Tracking** property:
+  - Enabled (the default): `playing`, `paused` or `idle`, from the room's play, pause and stop events, or `off`
+  - Disabled: designed to work like Home Assistant's official Control4 integration. `playing` and `paused` are read from the source, `on` means that it is stopped or doesn't report its state, and `off` that the room is off
+  - A `sync_state` command can set the state (`playing`, `paused` or `idle`) in either case, unless the source reports its own
 - `volume_level`: Volume level from 0.0 to 1.0
 - `is_volume_muted`: Boolean mute state
+- `device_class`: `tv` if the room has Watch sources, `speaker` if it only has Listen sources, or `null` if it has none
+- `source`: Name of the source in use, or `null`
+- `sources`: What can be selected: the sources in the room's Watch and Listen menus. Sources that share a name have their ID added to it
 
 ## Command Format
 
 Commands are sent to the command topic in two formats:
 
 ### Simple String Commands
-- `ON` - Turn on the media room
+- `ON` - Turn on the media room. Control4 has no command for this, so the driver selects the source used last, or the first one if it hasn't seen the room in use
 - `OFF` - Turn off the media room (ROOM_OFF command)
 - `0.0` to `1.0` - Set volume level (0% to 100%)
 - `true` - Mute audio
@@ -103,6 +112,7 @@ Commands are sent to the command topic in two formats:
 
 ### JSON Commands
 ```json
+{"command": "select_source", "source_id": 123} // Select a source, by its ID in "sources"
 {"command": "volume_up"}         // Volume up by one Control4 step
 {"command": "volume_down"}       // Volume down by one Control4 step
 {"command": "media_play"}        // Play
@@ -117,9 +127,11 @@ Commands are sent to the command topic in two formats:
 ## Supported Features
 
 - Turn On/Off
+- Source Selection
+- TV or Speaker Type, from the room's Watch and Listen menus
 - Volume Control (0-100%), and volume up/down in Control4's own steps
 - Mute/Unmute
-- State Tracking (off/idle/playing/paused)
+- State Tracking (off/on/idle/playing/paused)
 - Transport Controls (Play/Pause/Stop)
 - Next/Previous Track (Skip)
 - Scan Forward/Reverse (Fast Forward/Rewind)
