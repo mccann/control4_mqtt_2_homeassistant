@@ -85,7 +85,16 @@ The state topic publishes JSON with the following fields:
   "is_volume_muted": false,
   "device_class": "tv",
   "source": "Apple TV",
-  "sources": [{"id": 123, "name": "Apple TV"}, {"id": 456, "name": "Radio"}]
+  "source_mode": "listen",
+  "sources": [{"id": 123, "name": "Apple TV"}, {"id": 456, "name": "Radio"}],
+  "media_title": "Song title",
+  "media_artist": "Artist",
+  "media_album": "Album",
+  "media_channel": null,
+  "media_image_url": "https://example.com/artwork.jpg",
+  "media_context": "Playlist name",
+  "media_context_type": "playlist",
+  "app_name": null
 }
 ```
 
@@ -96,8 +105,12 @@ The state topic publishes JSON with the following fields:
 - `volume_level`: Volume level from 0.0 to 1.0
 - `is_volume_muted`: Boolean mute state
 - `device_class`: `tv` if the room has Watch sources, `speaker` if it only has Listen sources, or `null` if it has none
-- `source`: Name of the source in use, or `null`
+- `source`: Name of the source in use, or `null`. When Control4's Digital Media is playing, this is the service it plays from, such as TuneIn
+- `source_mode`: `watch` if the source was selected to watch, `listen` if it was selected to listen to, or `null` if there is no source or it isn't known. This tells apart, for example, watching an Apple TV and using it for AirPlay audio. Home Assistant shows it as an attribute, for use in automations and templates: `{{ state_attr('media_player.den_media', 'source_mode') }}`
 - `sources`: What can be selected: the sources in the room's Watch and Listen menus. Sources that share a name have their ID added to it
+- `media_title`, `media_artist`, `media_album`, `media_channel`, `media_image_url`: What is playing, from the room's `CURRENT MEDIA INFO` variable. Each is `null` if the source doesn't report it
+- `media_context`, `media_context_type`: What the track is played from, and its type, such as `playlist`, `album`, `artist`, `show`, `station` or `collection` (Liked Songs). Home Assistant shows both as attributes, and a playlist also as `media_playlist`. Only Spotify is known to report it, otherwise they are `null`
+- `app_name`: The app or service that the source is playing, if it names one in an `APP_NAME` or `CURRENT_SERVICE` variable, otherwise `null`. For example, a Sonos playing Spotify has `Sonos` as its `source` and `Spotify` here
 
 ## Command Format
 

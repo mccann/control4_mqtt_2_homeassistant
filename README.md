@@ -28,7 +28,7 @@ Each Control4 device becomes one Home Assistant device, with the entities below.
 | Blind group | The same, as a cover group that lists its members ([details](#cover-groups)). |
 | Thermostat | Climate entity: modes Off, Heat, Cool and Heat/Cool (two setpoints); fan modes Auto, On and Circulate; current temperature, humidity and what it is doing (heating, cooling, idle). 50-90 °F in 1° steps. With **Enable LED Color Control**: a text entity for its button LED color. |
 | Contact sensor | A door binary sensor per bound input, plus battery level (%), battery voltage (mV) and temperature (°F) sensors when the sensor reports them. |
-| Media room (experimental) | Media player with power, source selection, volume and mute, through the custom component. |
+| Media room (experimental) | Media player with power, source selection, volume and mute, and the title, artist, album, channel and artwork of what is playing, through the custom component. |
 
 ### Dimmer entities
 

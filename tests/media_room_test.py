@@ -3,9 +3,12 @@
 Run from the project directory with: python tests/media_room_test.py
 Requires lupa, like the other Python tests.
 """
+import base64
 import json
 import unittest
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from lupa import LuaRuntime
 
@@ -57,6 +60,10 @@ class MediaRoomTests(unittest.TestCase):
     def setUp(self):
         self.lua = LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute(MOCK)
+        self.lua.globals().C4["ParseXml"] = lambda _, xml: self.parse_xml(xml)
+        self.lua.globals().C4["Base64Decode"] = lambda _, text: base64.b64decode(text).decode()
+        self.lua.globals().C4["JsonDecode"] = lambda _, text: self.to_lua(json.loads(text))
+        self.lua.globals().C4["GetControllerNetworkAddress"] = lambda _: "192.0.2.1"
         self.lua.execute(DRIVER.read_text(encoding="utf-8") + """
             function testMonitorRoom() gMonitoredMediaRooms = {5}; gMQTTConnected = true end
             testRoomEvents = ROOM_EVENTS""")
@@ -67,6 +74,20 @@ class MediaRoomTests(unittest.TestCase):
         """)
         self.g = self.lua.globals()
         self.mock = self.g.mock
+
+    def to_lua(self, value):
+        if isinstance(value, dict):
+            return self.lua.table_from({key: self.to_lua(item) for key, item in value.items()})
+        if isinstance(value, list):
+            return self.lua.table_from([self.to_lua(item) for item in value])
+        return value
+
+    def parse_xml(self, xml):
+        def to_table(element):
+            return self.lua.table_from({
+                "Name": element.tag, "Value": element.text or "",
+                "ChildNodes": self.lua.table_from([to_table(child) for child in element])})
+        return to_table(ElementTree.fromstring(xml))
 
     def set_menus(self, watch, listen):
         self.mock.menus.GET_WATCH_DEVICES = self.lua.table_from(watch)
@@ -127,6 +148,33 @@ class MediaRoomTests(unittest.TestCase):
         self.assertEqual(self.state()["source"], "Navigator")
         self.change(VIDEO_DEVICE, APPLE_TV)
         self.assertEqual(self.state()["source"], "Apple TV")
+
+    def test_source_mode_tells_watching_from_listening(self):
+        self.change(POWER_STATE, 1)
+        self.assertIsNone(self.state()["source_mode"])
+        for selected, video, audio, expected in (
+                (APPLE_TV, APPLE_TV, APPLE_TV, "watch"),
+                (APPLE_TV, 0, APPLE_TV, "listen"),       # The same source, such as for AirPlay
+                (APPLE_TV, APPLE_TV, 0, "watch"),
+                (RADIO, APPLE_TV, RADIO, "listen"),      # With the video of another source
+                (APPLE_TV, APPLE_TV, RADIO, "watch"),
+                (APPLE_TV, BLU_RAY, BLU_RAY, "watch"),   # The source plays through another device
+                (0, 0, RADIO, "listen"),
+                (APPLE_TV, 0, 0, None),
+                (0, 0, 0, None)):
+            self.change(SELECTED_DEVICE, selected)
+            self.change(AUDIO_DEVICE, audio)
+            self.change(VIDEO_DEVICE, video)
+            with self.subTest(selected=selected, video=video, audio=audio):
+                self.assertEqual(self.state()["source_mode"], expected)
+
+    def test_streaming_service_is_listened_to(self):
+        self.play_digital_media(RADIO)
+        self.change(AUDIO_DEVICE, DIGITAL_MEDIA)
+        for video in (0, APPLE_TV):
+            self.change(VIDEO_DEVICE, video)
+            self.assertEqual(self.state()["source"], 'Radio "é"')
+            self.assertEqual(self.state()["source_mode"], "listen")
 
     def test_sources_sharing_a_name_are_told_apart(self):
         self.mock.names[BLU_RAY] = "Apple TV"
@@ -210,7 +258,7 @@ class MediaRoomTests(unittest.TestCase):
         self.set_media_info(f"<mediainfo><deviceid>{BLU_RAY}</deviceid></mediainfo>")
         self.change(POWER_STATE, 1)
         self.assertEqual(self.state()["state"], "idle")
-        self.assertEqual(set(self.mock.listeners), set())
+        self.assertEqual(set(self.mock.listeners), {"5:1031"})  # The media info, not the source
 
     def test_changing_the_tracking_setting_takes_effect_at_once(self):
         self.set_playback(BLU_RAY, PAUSED="1")
@@ -222,7 +270,7 @@ class MediaRoomTests(unittest.TestCase):
         self.assertEqual(set(self.mock.listeners), {"5:1031", f"{BLU_RAY}:1001"})
         self.set_tracking("Enabled")
         self.assertEqual(self.state()["state"], "idle")
-        self.assertEqual(set(self.mock.listeners), set())
+        self.assertEqual(set(self.mock.listeners), {"5:1031"})  # The media info, not the source
 
     def test_the_setting_is_in_the_driver_and_on_by_default(self):
         xml = (DRIVER.parent / "driver.xml").read_text(encoding="utf-8")
@@ -272,6 +320,75 @@ class MediaRoomTests(unittest.TestCase):
                 self.g.OnWatchedVariableChanged(BLU_RAY, variable, value)
                 self.assertEqual(self.state()["state"], expected)
 
+    def test_playback_state_in_words(self):
+        """Spotify Connect has a State variable on its protocol device, which stays "paused" after it stops."""
+        def set_state(word):
+            self.set_playback(90, State=word)
+            self.g.OnWatchedVariableChanged(90, 1001, word)
+        self.set_tracking("Disabled")
+        self.g.PublishMediaRoomState(5)
+        set_state("playing")
+        self.play_digital_media(APPLE_TV)  # The proxy of device 90
+        for word, expected in (("playing", "playing"), ("paused", "paused"), ("Playing", "playing"),
+                               ("stopped", "on"), ("something else", "on"), ("", "on"), ("paused", "paused")):
+            set_state(word)
+            self.assertEqual(self.state()["state"], expected)
+        self.change(POWER_STATE, 0)
+        self.assertEqual(self.state()["state"], "off")
+        self.change(POWER_STATE, 1)
+        self.set_media_info("")
+        self.assertEqual(self.state()["state"], "on")
+
+    def set_queues(self, *queues):
+        """Give Digital Media a queue for each (state, rooms)."""
+        xml = "".join(f"<queue><id>1</id><state>{state}</state><song id='' source='2'/><rooms>"
+                      + "".join(f"<id>{room}</id>" for room in rooms) + "</rooms></queue>" for state, rooms in queues)
+        self.set_playback(DIGITAL_MEDIA, QUEUE_STATUS_V2=f"<queues>{xml}</queues>")
+        self.g.OnWatchedVariableChanged(DIGITAL_MEDIA, 1001, "")
+
+    def test_playback_state_comes_from_the_queue_of_digital_media(self):
+        """TuneIn doesn't report its own state."""
+        self.set_tracking("Disabled")
+        self.g.PublishMediaRoomState(5)
+        self.set_queues(("Play", [5]))
+        self.play_digital_media(RADIO)
+        for queues, expected in (([("Play", [5])], "playing"), ([("Pause", [5])], "paused"), ([("Stop", [5])], "on"),
+                                 ([("Play", [55, 15]), ("Pause", [9, 5])], "paused"),
+                                 ([("Play", [9])], "on"), ([], "on"), ([("Play", [5])], "playing")):
+            self.set_queues(*queues)
+            self.assertEqual(self.state()["state"], expected)
+        self.change(POWER_STATE, 0)
+        self.assertEqual(self.state()["state"], "off")
+
+    def test_source_state_counts_over_the_queue(self):
+        """Spotify's queue says "Play" while it is paused."""
+        self.set_tracking("Disabled")
+        self.g.PublishMediaRoomState(5)
+        self.set_playback(90, State="paused")
+        self.set_queues(("Play", [5]))
+        self.play_digital_media(APPLE_TV)
+        self.assertEqual(self.state()["state"], "paused")
+
+    def test_app_name(self):
+        for tracking in ("Enabled", "Disabled"):
+            self.set_tracking(tracking)
+            self.g.PublishMediaRoomState(5)
+            self.change(POWER_STATE, 1)
+            self.change(SELECTED_DEVICE, APPLE_TV)
+            for variable in ("APP_NAME", "CURRENT_SERVICE"):
+                self.set_playback(90, **{variable: "Spotify"})
+                self.set_media_info(f"<mediainfo><deviceid>{APPLE_TV}</deviceid></mediainfo>")
+                self.assertEqual(self.state()["app_name"], "Spotify")
+                self.set_playback(90, **{variable: "TuneIn"})
+                self.g.OnWatchedVariableChanged(90, 1001, "TuneIn")
+                self.assertEqual(self.state()["app_name"], "TuneIn")
+            self.set_playback(90, APP_NAME="")
+            self.g.PublishMediaRoomState(5)
+            self.assertIsNone(self.state()["app_name"])
+            self.set_playback(90, APP_NAME="Spotify")
+            self.change(SELECTED_DEVICE, BLU_RAY)  # The media info is still the Apple TV's
+            self.assertIsNone(self.state()["app_name"])
+
     def test_playback_state_comes_from_the_protocol_device_behind_a_proxy(self):
         self.set_tracking("Disabled")
         self.g.PublishMediaRoomState(5)
@@ -304,6 +421,103 @@ class MediaRoomTests(unittest.TestCase):
         self.assertEqual(set(self.mock.listeners), {"5:1031", f"{RADIO}:1001"})
         self.set_media_info("")
         self.assertEqual(set(self.mock.listeners), {"5:1031"})
+
+    def play_digital_media(self, service, details=""):
+        self.change(POWER_STATE, 1)
+        self.change(SELECTED_DEVICE, DIGITAL_MEDIA)
+        self.set_media_info(f"<mediainfo><deviceid>{DIGITAL_MEDIA}</deviceid>"
+                            f"<medSrcDev>{service}</medSrcDev>{details}</mediainfo>")
+
+    def now_playing(self):
+        return {name: value for name, value in self.state().items() if name.startswith("media_") and value}
+
+    def test_digital_media_shows_the_service_it_plays(self):
+        for tracking in ("Enabled", "Disabled"):
+            self.set_tracking(tracking)
+            self.g.PublishMediaRoomState(5)
+            self.play_digital_media(RADIO)
+            self.assertEqual(self.state()["source"], 'Radio "é"')
+            self.play_digital_media(UNLISTED)
+            self.assertEqual(self.state()["source"], "Navigator")
+            self.set_media_info("")
+            self.assertEqual(self.state()["source"], "Digital Media")
+
+    def test_digital_media_service_is_used_to_turn_on_again(self):
+        self.g.PublishMediaRoomState(5)
+        self.play_digital_media(RADIO)
+        self.change(SELECTED_DEVICE, 0)
+        self.change(POWER_STATE, 0)
+        self.send("ON")
+        self.assertEqual(self.commands(), [(5, "SELECT_AUDIO_DEVICE", RADIO)])
+
+    def test_synced_state_is_forgotten_when_the_service_changes(self):
+        self.set_tracking("Disabled")
+        self.g.PublishMediaRoomState(5)
+        self.play_digital_media(RADIO)
+        self.send({"command": "sync_state", "state": "paused"})
+        self.play_digital_media(RADIO, "<title>Next song</title>")
+        self.assertEqual(self.state()["state"], "paused")
+        self.play_digital_media(APPLE_TV)
+        self.assertEqual(self.state()["state"], "on")
+
+    def test_now_playing_details(self):
+        self.g.PublishMediaRoomState(5)
+        for url, expected in (("https://example.com/a.jpg?b=1&c=2", "https://example.com/a.jpg?b=1&c=2"),
+                              ("controller://art/a.jpg", "http://192.0.2.1/art/a.jpg"), ("file:///a.jpg", None)):
+            image = base64.b64encode(url.encode()).decode()
+            self.play_digital_media(RADIO, f"<title>Say &quot;é&quot;</title><artist>A &amp; B</artist>"
+                                           f"<album>LP</album><channel>FM 1</channel><img>{image}</img>")
+            details = {"media_title": 'Say "é"', "media_artist": "A & B", "media_album": "LP", "media_channel": "FM 1"}
+            if expected:
+                details["media_image_url"] = expected
+            self.assertEqual(self.now_playing(), details)
+        self.play_digital_media(RADIO, "<title/><artist></artist>")
+        self.assertEqual(self.now_playing(), {})
+        self.set_media_info("not xml")
+        self.assertEqual(self.now_playing(), {})
+
+    def play_spotify(self, *tracks):
+        """Play tracks given as Spotify Connect does: escaped JSON inside the stream status."""
+        tracks_json = json.dumps({"tracks": tracks}).replace("\\", "\\\\").replace('"', '\\"')
+        self.play_digital_media(RADIO, "<streamStatus>audioquality=Radio,status=OK_playing,"
+                                       f'title="{escape(tracks_json)}"</streamStatus>')
+
+    def test_context_is_what_the_current_track_is_played_from(self):
+        self.g.PublishMediaRoomState(5)
+        other = {"playback_source": "Other", "playback_source_uri": "spotify:playlist:1"}
+        for name, uri, expected_type in (('Rock & "Roll", {é}', "spotify:playlist:2", "playlist"),
+                                         ("Old", "spotify:user:me:playlist:2", "playlist"),
+                                         ("LP", "spotify:album:3", "album"), ("Band", "spotify:artist:4", "artist"),
+                                         ("Podcast", "spotify:show:5", "show"),
+                                         ("Radio", "spotify:station:artist:4", "station"),
+                                         ("Liked Songs", "spotify:collection", "collection"),
+                                         ("Liked Songs", "spotify:user:me:collection", "collection"),
+                                         ("Mix", "", None)):
+            current = {"playback_source": name, "playback_source_uri": uri, "current": True}
+            self.play_spotify(other, current, other)
+            self.assertEqual(self.state()["media_context"], name)
+            self.assertEqual(self.state()["media_context_type"], expected_type)
+
+    def test_no_context_without_a_current_track(self):
+        self.g.PublishMediaRoomState(5)
+        for tracks in ((), ({"playback_source": "Other"},), ({"current": True},)):
+            self.play_spotify(*tracks)
+            self.assertIsNone(self.state()["media_context"])
+        for status in ("status=OK_playing", 'title="{broken}"', 'title="Song"'):
+            self.play_digital_media(RADIO, f"<title>Song</title><streamStatus>{status}</streamStatus>")
+            self.assertIsNone(self.state()["media_context"])
+            self.assertEqual(self.state()["media_title"], "Song")
+
+    def test_details_left_from_another_source_are_not_shown(self):
+        self.g.PublishMediaRoomState(5)
+        self.play_digital_media(RADIO, "<title>Song</title>")
+        self.assertEqual(self.now_playing(), {"media_title": "Song"})
+        self.change(SELECTED_DEVICE, BLU_RAY)
+        self.assertEqual(self.now_playing(), {})
+        self.assertEqual(self.state()["source"], "Blu-ray")
+        self.change(SELECTED_DEVICE, DIGITAL_MEDIA)
+        self.change(POWER_STATE, 0)
+        self.assertEqual(self.now_playing(), {})
 
     def test_media_info_formats(self):
         for text, expected in (("<mediainfo><medSrcDev>7</medSrcDev></mediainfo>", 7),

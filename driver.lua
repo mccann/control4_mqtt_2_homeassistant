@@ -3108,6 +3108,139 @@ function PublishThermostatButtonLEDState(thermostatID)
     return PublishMQTT(stateTopic, hexColor, 1, true)  -- QoS 1, retained
 end
 
+-- Media Room Media Info
+-- Each room says what it is playing in a variable, as XML:
+-- <mediainfo><deviceid>100002</deviceid><medSrcDev>456</medSrcDev><title>...</title>...</mediainfo>
+-- "deviceid" is the device that plays it. For streaming that is Digital Media, and "medSrcDev" is the
+-- service it plays from, such as TuneIn.
+local MEDIA_INFO_VARIABLE = "CURRENT MEDIA INFO"
+
+function GetMediaInfoVariable(roomID)
+    return GetVariablesByName(roomID)[MEDIA_INFO_VARIABLE]
+end
+
+-- Artwork is given as a base64-encoded URL. One on the controller itself starts with controller://
+function DecodeArtworkURL(encodedURL)
+    local decoded, url = pcall(C4.Base64Decode, C4, encodedURL)
+    if not decoded or type(url) ~= "string" then
+        return nil
+    end
+    local controllerPath = string.match(url, "^controller://(.+)$")
+    if controllerPath then
+        return "http://" .. C4:GetControllerNetworkAddress() .. "/" .. controllerPath
+    end
+    local isWebURL = string.match(url, "^https?://") ~= nil
+    return isWebURL and url or nil
+end
+
+-- The track that is playing, from the tracks that Spotify lists in the media info's stream status:
+-- ...,status=OK_playing,title="{\"tracks\":[{\"track\":\"...\",\"current\":true,...},...]}"
+-- It is nil for a stream status without them.
+function GetCurrentStreamTrack(streamStatus)
+    local escapedJSON = string.match(streamStatus or "", 'title="({.*})"')
+    if not escapedJSON then
+        return nil
+    end
+    local json = string.gsub(escapedJSON, "\\(.)", "%1")
+    local decoded, stream = pcall(C4.JsonDecode, C4, json)
+    local tracks = decoded and type(stream) == "table" and stream.tracks
+    if type(tracks) ~= "table" then
+        return nil
+    end
+    for _, track in ipairs(tracks) do
+        if track.current == true then
+            return track
+        end
+    end
+    return nil
+end
+
+-- The type in a Spotify URI: "playlist", "album", "artist", "show", "station", "collection" (Liked
+-- Songs) or any other. It comes first, spotify:<type>:<id>, or after a user:
+-- spotify:user:<name>:<type>:<id>
+function GetSpotifyURIType(uri)
+    local text = tostring(uri)
+    return string.match(text, "^spotify:user:[^:]+:(%a+)") or string.match(text, "^spotify:(%a+)")
+end
+
+-- What a track is played from: {name, type}, or nil. The type is nil if it isn't known.
+function GetPlaybackContext(track)
+    local name = track and track.playback_source
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    return {name = name, type = GetSpotifyURIType(track.playback_source_uri)}
+end
+
+-- A room's media info, or nil if it has none. Fields that are missing or empty are nil.
+function ReadMediaInfo(roomID)
+    local variable = GetMediaInfoVariable(roomID)
+    local xml = variable and tostring(variable.value) or ""
+    if xml == "" then
+        return nil
+    end
+    local parsed, root = pcall(C4.ParseXml, C4, xml)
+    if not parsed or type(root) ~= "table" then
+        return nil
+    end
+
+    local function text(name)
+        local node = GetXmlChild(root, name)
+        local value = node and node.Value
+        return value ~= "" and value or nil
+    end
+    local function deviceID(name)
+        local id = tonumber(text(name) or "") or 0
+        return id > 0 and id or nil
+    end
+    local artwork = text("img")
+    return {
+        playerID = deviceID("deviceid"),
+        serviceID = deviceID("medSrcDev"),
+        title = text("title"),
+        artist = text("artist"),
+        album = text("album"),
+        channel = text("channel"),
+        imageURL = artwork and DecodeArtworkURL(artwork),
+        context = GetPlaybackContext(GetCurrentStreamTrack(text("streamStatus")))
+    }
+end
+
+-- What a room is playing now, or nil. Control4 can leave the last title in a room's media info after
+-- the room is turned off or changes to another source, so it only counts for a device in use.
+function GetCurrentMediaInfo(roomID)
+    local mediaInfo = IsMediaRoomOn(roomID) and ReadMediaInfo(roomID)
+    if not mediaInfo then
+        return nil
+    end
+    for _, variableID in ipairs(ROOM_SOURCE_VARIABLES) do
+        local deviceInUse = tonumber(C4:GetDeviceVariable(roomID, variableID) or "") or 0
+        local isPlayer = deviceInUse == mediaInfo.playerID
+        local isService = deviceInUse == mediaInfo.serviceID
+        if isPlayer or isService then
+            return mediaInfo
+        end
+    end
+    return nil
+end
+
+-- The now-playing fields of a room's state message, as JSON text
+function MediaRoomNowPlayingJSON(roomID, appName)
+    local currentMediaInfo = GetCurrentMediaInfo(roomID)
+    local currentAppName = currentMediaInfo and appName
+    local mediaInfo = currentMediaInfo or {}
+    local context = mediaInfo.context or {}
+    return string.format('"media_title": %s,\n  "media_artist": %s,\n  "media_album": %s,\n' ..
+        '  "media_channel": %s,\n  "media_image_url": %s,\n' ..
+        '  "media_context": %s,\n  "media_context_type": %s,\n' ..
+        '  "app_name": %s',
+        EncodeJSON(mediaInfo.title or JSON_NULL), EncodeJSON(mediaInfo.artist or JSON_NULL),
+        EncodeJSON(mediaInfo.album or JSON_NULL), EncodeJSON(mediaInfo.channel or JSON_NULL),
+        EncodeJSON(mediaInfo.imageURL or JSON_NULL),
+        EncodeJSON(context.name or JSON_NULL), EncodeJSON(context.type or JSON_NULL),
+        EncodeJSON(currentAppName or JSON_NULL))
+end
+
 -- Media Room Sources
 -- A room's menus also hold entries that Control4's Navigators don't show as sources:
 -- - Now Playing, Zones and the like aren't devices. They have a negative ID, which is written as an
@@ -3202,12 +3335,30 @@ function IsRoomSourceVariable(variableID)
     return false
 end
 
+-- The service that a device in use plays from, if the device isn't a source itself: Digital Media
+-- isn't in the room's menus, but services such as TuneIn are. Otherwise the device.
+function ResolveStreamingService(roomID, deviceID, mediaInfo)
+    local isSource = FindMediaRoomSource(roomID, deviceID) ~= nil
+    local isPlayingService = mediaInfo and mediaInfo.playerID == deviceID and mediaInfo.serviceID
+    if isPlayingService and not isSource then
+        return mediaInfo.serviceID
+    end
+    return deviceID
+end
+
+-- The device in one of ROOM_SOURCE_VARIABLES, or 0 for none
+function ReadRoomDeviceID(roomID, variableID)
+    return tonumber(C4:GetDeviceVariable(roomID, variableID) or "") or 0
+end
+
 -- The source a room is using, or nil. A device outside the room's menus still gets its name shown.
 function GetCurrentMediaRoomSource(roomID)
+    local mediaInfo = ReadMediaInfo(roomID)
     local unlistedDevice = nil
     for _, variableID in ipairs(ROOM_SOURCE_VARIABLES) do
-        local deviceID = tonumber(C4:GetDeviceVariable(roomID, variableID) or "") or 0
+        local deviceID = ReadRoomDeviceID(roomID, variableID)
         if deviceID > 0 then
+            deviceID = ResolveStreamingService(roomID, deviceID, mediaInfo)
             local source = FindMediaRoomSource(roomID, deviceID)
             if source then
                 return source
@@ -3219,6 +3370,26 @@ function GetCurrentMediaRoomSource(roomID)
         end
     end
     return unlistedDevice
+end
+
+-- Whether a room's current source was selected to "watch" or to "listen", or nil if that's unknown.
+-- An Apple TV can be either: only watching it makes it the room's video device too. A room can also
+-- listen to one source with the video of another.
+function GetMediaRoomSourceMode(roomID, currentSource)
+    if not currentSource then
+        return nil
+    end
+    local videoID = ReadRoomDeviceID(roomID, VARIABLE_IDS.ROOM_VIDEO_DEVICE)
+    local audioID = ReadRoomDeviceID(roomID, VARIABLE_IDS.ROOM_AUDIO_DEVICE)
+    local audioSourceID = ResolveStreamingService(roomID, audioID, ReadMediaInfo(roomID))
+
+    local hasVideo = videoID > 0
+    local hasAudio = audioID > 0
+    local isVideoFromAnotherSource = audioSourceID == currentSource.id and videoID ~= currentSource.id
+    if hasVideo and not isVideoFromAnotherSource then
+        return "watch"
+    end
+    return hasAudio and "listen" or nil
 end
 
 function LastMediaRoomSourceKey(roomID)
@@ -3304,8 +3475,9 @@ function MediaRoomSourceJSON(roomID, currentSource)
     for _, source in ipairs(GetMediaRoomSources(roomID)) do
         table.insert(selectable, {id = source.id, name = source.name})
     end
-    return string.format('"source": %s,\n  "sources": %s',
-        EncodeJSON(currentSource and currentSource.name or JSON_NULL), EncodeJSON(selectable))
+    return string.format('"source": %s,\n  "source_mode": %s,\n  "sources": %s',
+        EncodeJSON(currentSource and currentSource.name or JSON_NULL),
+        EncodeJSON(GetMediaRoomSourceMode(roomID, currentSource) or JSON_NULL), EncodeJSON(selectable))
 end
 
 -- Media Room Playback State
@@ -3330,12 +3502,14 @@ function OnButtonPressTrackingChanged()
     end
 end
 
-local MEDIA_INFO_VARIABLE = "CURRENT MEDIA INFO"
 local PLAYBACK_VARIABLES = {  -- The first one that is true counts
     {name = "PLAYING", state = "playing"},
     {name = "PAUSED", state = "paused"},
     {name = "STOPPED", state = "on"}
 }
+-- Some drivers, such as Spotify Connect, have one variable that says it in words instead
+local PLAYBACK_STATE_VARIABLE = "State"
+local PLAYBACK_STATE_WORDS = {playing = "playing", paused = "paused", stopped = "on"}
 
 -- Variables watched for each room's playback state: [roomID] = {["<deviceID>:<variableID>"] = variable}
 gPlaybackVariables = {}
@@ -3366,17 +3540,85 @@ function GetPlayingDeviceID(mediaInfo)
     return playingID > 0 and playingID or nil
 end
 
+-- Add what a "State" variable says to a playback (see ReadSourcePlayback). Any driver can have one
+-- that means something else, so only the known words count. Spotify's stays "paused" after it stops,
+-- so it says nothing about a room that is off.
+function ReadPlaybackStateInWords(roomID, variable, playback)
+    if not variable then
+        return
+    end
+    table.insert(playback.variables, variable)
+    local state = PLAYBACK_STATE_WORDS[string.lower(tostring(variable.value))]
+    if state and IsMediaRoomOn(roomID) then
+        playback.isReported = true
+        playback.state = playback.state or state
+    end
+end
+
+-- Digital Media lists what it plays in a variable, with the rooms it plays in:
+-- <queues><queue>...<state>Play</state>...<rooms><id>5</id></rooms></queue></queues>
+local QUEUE_VARIABLE = "QUEUE_STATUS_V2"
+local QUEUE_STATES = {Play = "playing", Pause = "paused", Stop = "on"}
+
+function FindRoomQueueState(queues, roomID)
+    for queue in string.gmatch(tostring(queues), "<queue>(.-)</queue>") do
+        local rooms = string.match(queue, "<rooms>(.-)</rooms>") or ""
+        local isRoomInQueue = string.find(rooms, "<id>" .. roomID .. "</id>", 1, true) ~= nil
+        if isRoomInQueue then
+            return QUEUE_STATES[string.match(queue, "<state>(%a+)</state>") or ""]
+        end
+    end
+    return nil
+end
+
+-- Add what the queue says to a playback (see ReadSourcePlayback). This is for a service that doesn't
+-- report its own state, such as TuneIn. One that does counts instead: Spotify's queue says "Play"
+-- while it is paused.
+function ReadPlaybackStateFromQueue(roomID, playback)
+    local mediaInfo = ReadMediaInfo(roomID)
+    local playerID = mediaInfo and mediaInfo.playerID
+    local queues = playerID and GetVariablesByName(playerID)[QUEUE_VARIABLE]
+    if playback.isReported or not queues then
+        return
+    end
+    table.insert(playback.variables, queues)
+    local state = FindRoomQueueState(queues.value, roomID)
+    if state and IsMediaRoomOn(roomID) then
+        playback.isReported = true
+        playback.state = state
+    end
+end
+
+-- Variables that name the app or service a device is playing: Sonos has CURRENT_SERVICE
+local APP_VARIABLES = {"APP_NAME", "CURRENT_SERVICE"}
+
+-- Add the app or service that these devices name to a playback (see ReadSourcePlayback)
+function ReadAppName(deviceIDs, playback)
+    for _, deviceID in ipairs(deviceIDs) do
+        local variables = GetVariablesByName(deviceID)
+        for _, name in ipairs(APP_VARIABLES) do
+            local variable = variables[name]
+            if variable then
+                table.insert(playback.variables, variable)
+                local hasValue = variable.value ~= nil and variable.value ~= ""
+                if hasValue and not playback.appName then
+                    playback.appName = tostring(variable.value)
+                end
+            end
+        end
+    end
+end
+
 -- What the device a room is playing says about its playback:
 -- - state: "playing", "paused" or "on" (stopped), or nil if it doesn't say
 -- - isReported: whether it has playback variables at all
--- - variables: the ones this was read from, to watch
--- Nothing is read while button presses are tracked instead.
+-- - appName: the app or service it is playing, or nil
+-- - variables: the ones this was read from, to watch. The media info is always one of them, as it
+--   also holds the title and such.
+-- The state isn't read while button presses are tracked instead.
 function ReadSourcePlayback(roomID)
     local playback = {state = nil, isReported = false, variables = {}}
-    if IsButtonPressTrackingEnabled() then
-        return playback
-    end
-    local mediaInfo = GetVariablesByName(roomID)[MEDIA_INFO_VARIABLE]
+    local mediaInfo = GetMediaInfoVariable(roomID)
     if not mediaInfo then
         return playback
     end
@@ -3387,7 +3629,12 @@ function ReadSourcePlayback(roomID)
         return playback
     end
     local protocolDeviceID = BuildProxyToDeviceMap()[playingID]
-    for _, deviceID in ipairs({playingID, protocolDeviceID}) do
+    local deviceIDs = {playingID, protocolDeviceID}
+    ReadAppName(deviceIDs, playback)
+    if IsButtonPressTrackingEnabled() then
+        return playback
+    end
+    for _, deviceID in ipairs(deviceIDs) do
         local variables = GetVariablesByName(deviceID)
         for _, playbackVariable in ipairs(PLAYBACK_VARIABLES) do
             local variable = variables[playbackVariable.name]
@@ -3399,7 +3646,9 @@ function ReadSourcePlayback(roomID)
                 end
             end
         end
+        ReadPlaybackStateInWords(roomID, variables[PLAYBACK_STATE_VARIABLE], playback)
     end
+    ReadPlaybackStateFromQueue(roomID, playback)
     return playback
 end
 
@@ -3441,6 +3690,7 @@ function PublishRoomsUsingPlaybackVariable(deviceID, variableID)
     local key = deviceID .. ":" .. variableID
     for roomID, variables in pairs(gPlaybackVariables) do
         if variables[key] then
+            ForgetPlaybackStateIfSourceChanged(roomID)  -- Digital Media can change to another service
             PublishMediaRoomStateDebounced(roomID)
         end
     end
@@ -3505,9 +3755,11 @@ function PublishMediaRoomState(roomID)
   "volume_level": %.2f,
   "is_volume_muted": %s,
   "device_class": %s,
+  %s,
   %s
 }]], state, volume / 100.0, muteState and "true" or "false",
-     EncodeJSON(MediaRoomDeviceClass(roomID) or JSON_NULL), MediaRoomSourceJSON(roomID, currentSource))
+     EncodeJSON(MediaRoomDeviceClass(roomID) or JSON_NULL), MediaRoomSourceJSON(roomID, currentSource),
+     MediaRoomNowPlayingJSON(roomID, sourcePlayback.appName))
 
     local topic = "homeassistant/media_player/control4_room_" .. roomID .. "/state"
 

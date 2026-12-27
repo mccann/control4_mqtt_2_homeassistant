@@ -15,6 +15,7 @@ from homeassistant.components.media_player import (
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
+    MediaType,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME, CONF_UNIQUE_ID
@@ -172,6 +173,35 @@ class MqttMediaPlayer(MediaPlayerEntity):
         """Names of the sources that can be selected."""
         return list(self._source_ids)
 
+    @callback
+    def _update_now_playing(self, payload: dict[str, Any]) -> None:
+        """Update what is playing (not every driver version sends it)."""
+        self._attr_media_title = payload.get("media_title")
+        self._attr_media_artist = payload.get("media_artist")
+        self._attr_media_album_name = payload.get("media_album")
+        self._attr_media_channel = payload.get("media_channel")
+        self._attr_media_image_url = payload.get("media_image_url")
+        self._attr_app_name = payload.get("app_name")
+
+        # What the track is played from: a playlist, album, artist or such
+        context = payload.get("media_context")
+        context_type = payload.get("media_context_type")
+        self._attr_media_playlist = context if context_type == "playlist" else None
+        self._attr_extra_state_attributes = {
+            "media_context": context,
+            "media_context_type": context_type,
+            "source_mode": payload.get("source_mode"),  # "watch" or "listen"
+        }
+
+        # Home Assistant shows the artist only for music, and the channel only
+        # for a channel
+        if self._attr_media_artist or self._attr_media_album_name:
+            self._attr_media_content_type = MediaType.MUSIC
+        elif self._attr_media_channel:
+            self._attr_media_content_type = MediaType.CHANNEL
+        else:
+            self._attr_media_content_type = None
+
     async def async_added_to_hass(self) -> None:
         """Subscribe to MQTT topics."""
 
@@ -222,6 +252,8 @@ class MqttMediaPlayer(MediaPlayerEntity):
                     source["name"]: source["id"]
                     for source in payload.get("sources", [])
                 }
+
+                self._update_now_playing(payload)
 
                 # If no availability topic, mark as available when we receive state
                 if not self._availability_topic:
